@@ -1,24 +1,28 @@
-# fastStream
-Trajectory analysis in the flow field
+Trajectory analysis in the flow field. Application domain is city or marine navigation.
 
-## Building `fslFoam`
+Folder structure
+================
+fslFoam - OpenFOAM app
+test - OpenFOAM cases set for fslFoam
+utils - visualization utilities used in the tests
 
-In addition to OpenFOAM 10, the application requires Boost.Geometry headers.
-On Ubuntu, install them with:
+User cases
+==========
+##USER CASE 1: Drone navigation in an urban environment
+![Workflow diagram](doc/schematic/CityTrajectoryWorkflow.jpg)
 
-```sh
-sudo apt-get install libboost-dev
-```
+By Q4 2026, development has started on flow-assisted trajectory optimization. The current implementation constructs a trajectory using a visibility graph approach.
+![Workflow diagram](doc/schematic/2026Q4CityWorkflowImplemented.jpg)
+[Full Zermelo problem] (https://en.wikipedia.org/wiki/Zermelo%27s_navigation_problem) is under development.
 
-Boost.Geometry is header-only; no Boost library needs to be linked separately.
-Then source the OpenFOAM environment and build:
+##USER CASE 2: River boat navigation
+Under development
 
-```sh
-source /path/to/OpenFOAM-10/etc/bashrc
-cd src/fslFoam
-wmake
-```
+##USER CASE 3: Rove submerssible navigation
 
-The shared `minObstacleClearance` setting in `fsStreamLineDict` defaults to
-zero, which is valid and disables obstacle expansion. The retired
-`deviceRadius` setting is not read by the current application.
+##USER CASE 4: Drone navigation over complex terrain
+
+Dependencies
+============
+[OpenFOAM-10](https://github.com/OpenFOAM/OpenFOAM-10)
+
