@@ -3,6 +3,7 @@ Zermelo/ZermeloTrajectory.C
 Zermelo/ZermeloTrajectoryWriter.C
 Zermelo/ZermeloTrjGen.C
 Zermelo/ZermeloTrjNoFlow.C
+Zermelo/ZermeloTrjFull.C
 Streamlines/StreamlineVtkReader.C
 Streamlines/StreamlineSummaryWriter.C
 fslFoam.C
