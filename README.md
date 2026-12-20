@@ -2,9 +2,12 @@ Trajectory analysis in the flow field. Application domain is city or marine navi
 
 Folder structure
 ================
-fslFoam - OpenFOAM app
-test - OpenFOAM cases set for fslFoam
-utils - visualization utilities used in the tests
+fslFoam - OpenFOAM app;
+
+test - OpenFOAM cases set for fslFoam;
+
+utils - visualization utilities used in the tests;
+
 
 User cases
 ==========
@@ -21,6 +24,7 @@ Under development
 ##USER CASE 3: Rove submerssible navigation
 
 ##USER CASE 4: Drone navigation over complex terrain
+
 
 Dependencies
 ============
