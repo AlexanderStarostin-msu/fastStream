@@ -1,11 +1,15 @@
 Streamlines/MotionCorridorConstraint.C
+Streamlines/StreamlineVtkReader.C
+Streamlines/StreamlineSummaryWriter.C
+
 Zermelo/ZermeloTrajectory.C
 Zermelo/ZermeloTrajectoryWriter.C
+Zermelo/ZermeloTrajectoryReader.C
+
 Zermelo/ZermeloTrjGen.C
 Zermelo/ZermeloTrjNoFlow.C
 Zermelo/ZermeloTrjFull.C
-Streamlines/StreamlineVtkReader.C
-Streamlines/StreamlineSummaryWriter.C
+
 fslFoam.C
 
 EXE = $(FOAM_USER_APPBIN)/fslFoam

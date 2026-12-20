@@ -14,7 +14,8 @@ void writeVtk
 (
     const fileName& vtkFile,
     const std::vector<ZermeloTrajectory>& trajectories,
-    const bool includeMetadata
+    const bool includeMetadata,
+    const string& description
 )
 {
     std::ofstream vtk(vtkFile.c_str());
@@ -38,11 +39,9 @@ void writeVtk
         totalLineSize += trajectories[trajectoryi].waypoints.size() + 1;
     }
 
-    //TODO: Comment trajecory according to the naming_suffix of the computational module
-    // e.g.change to "Zermelo full-flow trajectories" for ZermeloTrjFull
     vtk
         << "# vtk DataFile Version 3.0\n"
-        << "Zermelo no-flow trajectories\n" 
+        << "Zermelo " << description.c_str() << " trajectories\n"
         << "ASCII\n"
         << "DATASET POLYDATA\n"
         << "POINTS " << totalPoints << " double\n"
@@ -145,15 +144,36 @@ void writeVtk
 }
 
 
+fileName ZermeloTrajectoryWriter::tracksFile
+(
+    const fileName& outputDir,
+    const word& suffix
+)
+{
+    return outputDir/fileName("zermelo-" + suffix + "-tracks.vtk");
+}
+
+
+fileName ZermeloTrajectoryWriter::linesFile
+(
+    const fileName& outputDir,
+    const word& suffix
+)
+{
+    return outputDir/fileName("zermelo-" + suffix + "-lines.vtk");
+}
+
+
 void ZermeloTrajectoryWriter::write
 (
     const fileName& tracksVtk,
     const fileName& linesVtk,
-    const std::vector<ZermeloTrajectory>& trajectories
+    const std::vector<ZermeloTrajectory>& trajectories,
+    const string& description
 )
 {
-    writeVtk(tracksVtk, trajectories, false);
-    writeVtk(linesVtk, trajectories, true);
+    writeVtk(tracksVtk, trajectories, false, description);
+    writeVtk(linesVtk, trajectories, true, description);
 }
 
 }

@@ -2,99 +2,74 @@
 #define ZermeloTrjFull_H
 
 #include "ZermeloTrjGen.H"
-#include "ZermeloTrjNoFlow.H"
-
-#include "autoPtr.H"
+#include "fileName.H"
 #include "interpolationCellPoint.H"
-#include "meshSearch.H"
+#include "vector2D.H"
 #include "volFields.H"
-
-#include <string>
-#include <vector>
 
 namespace Foam
 {
 
-// Approximation of the full Zermelo navigation problem in the fixed route
-// plane. The knots of the no-flow (visibility graph) baseline define the
-// route topology; between consecutive knots a local flow-aware graph is
-// searched for the minimum travel time (TTF) and the combined curve is
-// optimised globally while the knots are kept fixed.
+// Approximates the full Zermelo navigation problem in the CFD flow field U.
 //
-// The device keeps the planar speed deviceSpeed relative to the fluid and
-// corrects its heading for the planar flow velocity w (wind correction): a
-// straight track with the unit direction d is flown with the ground speed
-//     g = sqrt(deviceSpeed^2 - (w x d)^2) + w & d,
-// which is feasible only for |w x d| <= deviceSpeed and g > 0.
+// The knots (waypoints) of the no-flow visibility-graph trajectory are the
+// mandatory route vertices. Between every pair of consecutive knots a local
+// flow-aware graph (knots, obstacle vertices and flow-sampling points) is
+// searched for the minimum travel time, where every straight edge is flown
+// with the Zermelo heading that keeps the ground track on the edge. Edges
+// must stay inside the CFD mesh because the flow is unknown outside it.
+// The segment solutions are joined and the whole curve is then optimised for
+// the minimum time to fly (TTF) while the knots stay fixed.
+//
+// Optional ZermeloTrjFull entries (besides deviceSpeed and variableHeight):
+//     flowSamplesAlong        16   lattice intervals along a knot segment
+//     flowSamplesAcross        9   lattice lines across a knot segment
+//     corridorHalfWidthRatio 0.5   lattice half width / knot segment length
+//     flowSampleSpacing      auto  flow integration step along route edges
+//     optimizationIterations 100   curve relaxation sweeps per refinement
+//     curveRefinementLevels    2   curve subdivisions during optimisation
 class ZermeloTrjFull
 :
     public ZermeloTrjGen
 {
-public:
-    //- Data suffix of the full generator ("full")
-    static const word suffix;
+    fileName outputDir_;
+    label flowSamplesAlong_;
+    label flowSamplesAcross_;
+    scalar corridorHalfWidthRatio_;
+    scalar flowSampleSpacing_;
+    label optimizationIterations_;
+    label curveRefinementLevels_;
 
-private:
-    // Configuration
+    bool baselineProvided_;
+    std::vector<point> providedBaseline_;
 
-        label nFlowSamplesAlong_;
-        label nFlowSamplesAcross_;
-        scalar corridorWidthRatio_;
-        label maxCorridorExpansions_;
-        scalar neighbourRadiusFactor_;
-        scalar flowSampleSpacing_;
-        label curveIterations_;
-        label curveRefinementLevels_;
+    word velocityTime_;
+    autoPtr<volVectorField> UPtr_;
+    autoPtr<interpolationCellPoint<vector>> UInterpolatorPtr_;
 
-    // Flow data
+    mutable scalar sampleSpacing_;
 
-        meshSearch search_;
-        autoPtr<volVectorField> UPtr_;
-        autoPtr<interpolationCellPoint<vector>> UInterpolatorPtr_;
-        word velocityTimeName_;
-        scalar maxFlowSpeed_;
-        scalar domainTolerance_;
-        scalar sampleSpacing_;
+    void readVelocityField();
 
-    // Baseline
+    bool acquireBaselineKnots(std::vector<point>& knots) const;
 
-        std::vector<point> baselineKnots_;
-        std::vector<bool> relocatedKnots_;
-
-
-    bool readVelocityField();
-
-    bool readBaselineKnots
+    bool readBaselineFile
     (
-        const fileName& vtkFile,
+        const fileName& baselineFile,
         std::vector<point>& knots,
-        std::string& reason
+        string& reason
     ) const;
 
-    bool resolveBaseline
+    bool verifyBaseline
     (
-        const fileName& outputDir,
-        const ZermeloTrjNoFlow* baselineGenerator
-    );
-
-    void verifyBaseline();
+        const std::vector<point>& baseline,
+        std::vector<Point2>& knots
+    ) const;
 
     bool relocateKnot(const Point2& knot, Point2& relocated) const;
 
-    //- Planar flow velocity at a route-plane position; false outside the
-    //  CFD domain
-    bool sampleFlow(const Point2& position, vector& velocity) const;
+    bool sampleFlow(const Point2& position, vector2D& velocity) const;
 
-    //- As above, starting the cell search from seedCelli (updated)
-    bool sampleFlow
-    (
-        const Point2& position,
-        vector& velocity,
-        label& seedCelli
-    ) const;
-
-    //- Wind-corrected travel time along a straight track; false if the
-    //  track leaves the CFD domain or the flow cannot be compensated
     bool edgeTravelTime
     (
         const Point2& start,
@@ -108,29 +83,22 @@ private:
         scalar& travelTime
     ) const;
 
-    bool solveSegmentInCorridor
-    (
-        const Point2& start,
-        const Point2& end,
-        const scalar halfWidth,
-        const label nAcross,
-        std::vector<Point2>& path,
-        label& nNodes
-    ) const;
-
     bool solveSegment
     (
-        const label segmenti,
         const Point2& start,
         const Point2& end,
+        const std::size_t segmenti,
+        const std::size_t nSegments,
         std::vector<Point2>& path
     ) const;
 
-    void optimiseCurve
+    void optimizeCurve
     (
         std::vector<Point2>& route,
         std::vector<bool>& fixed
     ) const;
+
+    bool routeIsClear(const std::vector<Point2>& route) const;
 
 protected:
     virtual bool buildTrajectory
@@ -140,40 +108,28 @@ protected:
         std::vector<point>& waypoints
     ) const;
 
-    //- Wind-corrected travel time (TTF) of the trajectory
     virtual scalar trajectoryTravelTime
     (
         const std::vector<point>& waypoints
     ) const;
 
-    virtual word dataSuffix() const
-    {
-        return suffix;
-    }
-
-    virtual std::string trajectoryTitle() const;
+    virtual string trajectoryDescription() const;
 
 public:
     ZermeloTrjFull
     (
         const fvMesh& mesh,
         const dictionary& inputDict,
-        const dictionary& generatorDict
+        const dictionary& generatorDict,
+        const fileName& outputDir
     );
 
     virtual ~ZermeloTrjFull();
 
-    using ZermeloTrjGen::generate;
-
-    //- Generate the full Zermelo route into outputDir (postProcessing).
-    //  baselineGenerator: no-flow generator already run in this session
-    //  whose in-memory knots are reused; nullptr to use the baseline file
-    //  or, with a ZermeloTrjNoFlow block, a new no-flow calculation.
-    void generate
-    (
-        const fileName& outputDir,
-        const ZermeloTrjNoFlow* baselineGenerator = nullptr
-    );
+    // Use the knots of a no-flow trajectory computed in the same run instead
+    // of the serialized baseline file; an empty list means that the no-flow
+    // generator found no route
+    void setBaselineKnots(const std::vector<point>& knots);
 };
 
 }

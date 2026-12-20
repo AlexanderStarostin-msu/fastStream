@@ -1,17 +1,16 @@
 #include "ZermeloTrjFull.H"
+#include "ZermeloTrjNoFlow.H"
+#include "ZermeloTrajectoryReader.H"
+#include "ZermeloTrajectoryWriter.H"
+#include "OStringStream.H"
+#include "Switch.H"
 #include "error.H"
 #include "OSspecific.H"
-#include "OStringStream.H"
-#include "Time.H"
-#include "instantList.H"
-#include "mathematicalConstants.H"
 
 #include <algorithm>
 #include <cmath>
-#include <fstream>
 #include <limits>
 #include <queue>
-#include <utility>
 
 namespace Foam
 {
@@ -20,22 +19,35 @@ namespace bg = boost::geometry;
 namespace
 {
 
-struct QueueEntry
+// Flow-aware edges between lattice and obstacle vertices are limited to this
+// multiple of the lattice spacing; knots connect to every visible vertex
+const scalar connectionRadiusFactor = 2.5;
+
+// The local corridor is widened (doubled) when it has no feasible connection
+const label corridorAttempts = 3;
+
+// Upper bound of curve vertices created by the curve refinement
+const std::size_t maxCurveVertices = 4000;
+
+struct SegmentQueueEntry
 {
-    scalar estimatedTotalTime; // g + h (Estimated total travel time)
-    scalar timeFromStart;      // g (Travel time from the segment start)
+    scalar travelTime;
     label node;
 };
 
-struct QueueEntryGreater
+struct SegmentQueueEntryGreater
 {
-    bool operator()(const QueueEntry& a, const QueueEntry& b) const
+    bool operator()
+    (
+        const SegmentQueueEntry& a,
+        const SegmentQueueEntry& b
+    ) const
     {
-        return a.estimatedTotalTime > b.estimatedTotalTime;
+        return a.travelTime > b.travelTime;
     }
 };
 
-// Generalized progress reporter with a customizable step increment
+// Progress reporter with a customizable step increment (e.g. 1 for 1%)
 void reportProgress
 (
     const char* stage,
@@ -48,20 +60,14 @@ void reportProgress
     const label percent =
         total == 0
       ? 100
-      : static_cast<label>(100.0*completed/total);
+      : static_cast<label>(100.0 * completed / total);
 
     if (percent >= nextPercent || completed == total)
     {
-        Info<< "[Zermelo full] " << stage << ": " << percent << "% ("
+        Info<< "[Zermelo] " << stage << ": " << percent << "% ("
             << completed << '/' << total << ')' << endl;
-        nextPercent = ((percent/stepIncrement) + 1)*stepIncrement;
+        nextPercent = ((percent / stepIncrement) + 1) * stepIncrement;
     }
-}
-
-
-scalar planarSpeed(const vector& velocity)
-{
-    return Foam::sqrt(sqr(velocity.x()) + sqr(velocity.y()));
 }
 
 
@@ -95,149 +101,117 @@ ZermeloTrjGen::Point2 closestPointOnSegment
 }
 
 
-template<class Ring>
-void appendClosestRingPoints
-(
-    const ZermeloTrjGen::Point2& position,
-    const Ring& ring,
-    std::vector<std::pair<scalar, ZermeloTrjGen::Point2>>& candidates
-)
+scalar sumOf(const std::vector<scalar>& values)
 {
-    for (std::size_t edgei = 0; edgei + 1 < ring.size(); ++edgei)
+    scalar sum = 0;
+    for (std::size_t i = 0; i < values.size(); ++i)
     {
-        const ZermeloTrjGen::Point2 closest =
-            closestPointOnSegment(position, ring[edgei], ring[edgei + 1]);
-        candidates.push_back
-        (
-            std::make_pair(bg::distance(position, closest), closest)
-        );
+        sum += values[i];
     }
-}
-
-
-// ZermeloTrjFull configuration must describe a planar route: the flow-aware
-// optimization is carried out in the fixed route plane of ZermeloTrjGen.
-const dictionary& planarGeneratorDict(const dictionary& generatorDict)
-{
-    if (generatorDict.lookupOrDefault<Switch>("variableHeight", false))
-    {
-        FatalIOErrorInFunction(generatorDict)
-            << "ZermeloTrjFull solves the Zermelo problem in the fixed route "
-            << "plane between minHeight and maxHeight; variableHeight must "
-            << "be false" << exit(FatalIOError);
-    }
-    return generatorDict;
+    return sum;
 }
 
 }
-
-
-const word ZermeloTrjFull::suffix("full");
 
 
 ZermeloTrjFull::ZermeloTrjFull
 (
     const fvMesh& mesh,
     const dictionary& inputDict,
-    const dictionary& generatorDict
+    const dictionary& generatorDict,
+    const fileName& outputDir
 )
 :
-    ZermeloTrjGen(mesh, inputDict, planarGeneratorDict(generatorDict), false),
-    nFlowSamplesAlong_
+    ZermeloTrjGen(mesh, inputDict, generatorDict, false, "full"),
+    outputDir_(outputDir),
+    flowSamplesAlong_
     (
-        generatorDict.lookupOrDefault<label>("nFlowSamplesAlong", 16)
+        generatorDict.lookupOrDefault<label>("flowSamplesAlong", 16)
     ),
-    nFlowSamplesAcross_
+    flowSamplesAcross_
     (
-        generatorDict.lookupOrDefault<label>("nFlowSamplesAcross", 9)
+        generatorDict.lookupOrDefault<label>("flowSamplesAcross", 9)
     ),
-    corridorWidthRatio_
+    corridorHalfWidthRatio_
     (
-        generatorDict.lookupOrDefault<scalar>("corridorWidthRatio", 0.25)
-    ),
-    maxCorridorExpansions_
-    (
-        generatorDict.lookupOrDefault<label>("maxCorridorExpansions", 3)
-    ),
-    neighbourRadiusFactor_
-    (
-        generatorDict.lookupOrDefault<scalar>("neighbourRadiusFactor", 3)
+        generatorDict.lookupOrDefault<scalar>("corridorHalfWidthRatio", 0.5)
     ),
     flowSampleSpacing_
     (
         generatorDict.lookupOrDefault<scalar>("flowSampleSpacing", 0)
     ),
-    curveIterations_
+    optimizationIterations_
     (
-        generatorDict.lookupOrDefault<label>("curveIterations", 100)
+        generatorDict.lookupOrDefault<label>("optimizationIterations", 100)
     ),
     curveRefinementLevels_
     (
         generatorDict.lookupOrDefault<label>("curveRefinementLevels", 2)
     ),
-    search_(mesh),
-    UPtr_(nullptr),
-    UInterpolatorPtr_(nullptr),
-    velocityTimeName_(word::null),
-    maxFlowSpeed_(0),
-    domainTolerance_(1e3*geometryTolerance_),
-    sampleSpacing_(0),
-    baselineKnots_(),
-    relocatedKnots_()
+    baselineProvided_(false),
+    providedBaseline_(),
+    velocityTime_(),
+    UPtr_(),
+    UInterpolatorPtr_(),
+    sampleSpacing_(0)
 {
-    if (nFlowSamplesAlong_ < 1 || nFlowSamplesAcross_ < 2)
+    Info<< "[Zermelo] Validating full Zermelo configuration." << endl;
+
+    // The baseline knots must lie in the same fixed route plane
+    if (inputDict.isDict("ZermeloTrjNoFlow"))
     {
-        FatalIOErrorInFunction(generatorDict)
-            << "nFlowSamplesAlong must be at least 1 and nFlowSamplesAcross "
-            << "at least 2" << exit(FatalIOError);
+        const Switch baselineVariableHeight
+        (
+            inputDict.subDict("ZermeloTrjNoFlow").lookupOrDefault<Switch>
+            (
+                "variableHeight",
+                false
+            )
+        );
+        if (baselineVariableHeight != variableHeight_)
+        {
+            FatalIOErrorInFunction(generatorDict)
+                << "ZermeloTrjFull and its ZermeloTrjNoFlow baseline must "
+                << "use the same variableHeight setting"
+                << exit(FatalIOError);
+        }
     }
-    if (!(corridorWidthRatio_ > 0) || !std::isfinite(corridorWidthRatio_))
+
+    if (flowSamplesAlong_ < 1 || flowSamplesAcross_ < 1)
     {
         FatalIOErrorInFunction(generatorDict)
-            << "corridorWidthRatio must be positive and finite"
-            << exit(FatalIOError);
-    }
-    if (maxCorridorExpansions_ < 0 || maxCorridorExpansions_ > 8)
-    {
-        FatalIOErrorInFunction(generatorDict)
-            << "maxCorridorExpansions must be within [0, 8]"
+            << "flowSamplesAlong and flowSamplesAcross must be positive"
             << exit(FatalIOError);
     }
     if
     (
-        !(neighbourRadiusFactor_ >= 1.5)
-     || !std::isfinite(neighbourRadiusFactor_)
+        !(corridorHalfWidthRatio_ > 0)
+     || !std::isfinite(corridorHalfWidthRatio_)
     )
     {
         FatalIOErrorInFunction(generatorDict)
-            << "neighbourRadiusFactor must be finite and at least 1.5"
+            << "corridorHalfWidthRatio must be positive and finite"
             << exit(FatalIOError);
     }
-    if (!(flowSampleSpacing_ >= 0) || !std::isfinite(flowSampleSpacing_))
+    if
+    (
+        generatorDict.found("flowSampleSpacing")
+     && (!(flowSampleSpacing_ > 0) || !std::isfinite(flowSampleSpacing_))
+    )
     {
         FatalIOErrorInFunction(generatorDict)
-            << "flowSampleSpacing must be non-negative and finite "
-            << "(0 selects an automatic spacing)"
+            << "flowSampleSpacing must be positive and finite"
             << exit(FatalIOError);
     }
-    if (curveIterations_ < 0 || curveRefinementLevels_ < 0)
+    if (optimizationIterations_ < 0 || curveRefinementLevels_ < 0)
     {
         FatalIOErrorInFunction(generatorDict)
-            << "curveIterations and curveRefinementLevels must be "
-            << "non-negative" << exit(FatalIOError);
-    }
-    if (curveRefinementLevels_ > 6)
-    {
-        FatalIOErrorInFunction(generatorDict)
-            << "curveRefinementLevels must not exceed 6"
+            << "optimizationIterations and curveRefinementLevels must be "
+            << "non-negative"
             << exit(FatalIOError);
     }
 
-    Info<< "[Zermelo full] Flow-aware graph: " << nFlowSamplesAlong_
-        << " x " << nFlowSamplesAcross_ << " flow-sampling points per "
-        << "segment, corridor half-width " << corridorWidthRatio_
-        << " x segment length, up to " << maxCorridorExpansions_
-        << " corridor expansions." << endl;
+    readVelocityField();
 }
 
 
@@ -245,313 +219,434 @@ ZermeloTrjFull::~ZermeloTrjFull()
 {}
 
 
-std::string ZermeloTrjFull::trajectoryTitle() const
+string ZermeloTrjFull::trajectoryDescription() const
 {
-    return "Zermelo full-flow trajectories";
+    return "full-flow";
 }
 
 
-bool ZermeloTrjFull::readVelocityField()
+void ZermeloTrjFull::setBaselineKnots(const std::vector<point>& knots)
 {
-    UInterpolatorPtr_.clear();
-    UPtr_.clear();
-    maxFlowSpeed_ = 0;
+    baselineProvided_ = true;
+    providedBaseline_ = knots;
+}
 
+
+void ZermeloTrjFull::readVelocityField()
+{
     const Time& runTime = mesh_.time();
-    const instantList timeDirs(runTime.times());
-    label latestTimeIndex = -1;
+    const instantList times(runTime.times());
+
+    label latestTimei = -1;
     scalar latestTimeValue = -GREAT;
-    forAll(timeDirs, timei)
+    forAll(times, timei)
     {
         if
         (
-            timeDirs[timei].name() != runTime.constant()
-         && timeDirs[timei].value() > latestTimeValue
+            times[timei].name() != runTime.constant()
+         && times[timei].value() > latestTimeValue
         )
         {
-            latestTimeIndex = timei;
-            latestTimeValue = timeDirs[timei].value();
+            latestTimei = timei;
+            latestTimeValue = times[timei].value();
         }
     }
-    if (latestTimeIndex < 0)
+
+    if (latestTimei < 0)
     {
         WarningInFunction
-            << "The analyzed case has no numeric time directory; the full "
-            << "Zermelo route calculation is cancelled" << endl;
-        return false;
+            << "The analyzed case has no numeric time directory, so no "
+            << "velocity field U is available; the full Zermelo "
+            << "calculation is cancelled." << endl;
+        return;
     }
+    velocityTime_ = times[latestTimei].name();
 
-    velocityTimeName_ = timeDirs[latestTimeIndex].name();
-    IOobject UHeader
+    typeIOobject<volVectorField> UHeader
     (
         "U",
-        velocityTimeName_,
+        velocityTime_,
         mesh_,
         IOobject::MUST_READ,
         IOobject::NO_WRITE,
         false
     );
-    if (!UHeader.typeHeaderOk<volVectorField>(true))
+    if (!UHeader.headerOk())
     {
         WarningInFunction
-            << "No velocity field U is available at the latest time "
-            << velocityTimeName_ << " of the analyzed case; the full "
-            << "Zermelo route calculation is cancelled" << endl;
-        return false;
+            << "The analyzed case has no velocity field U at the latest "
+            << "time " << velocityTime_ << "; the full Zermelo calculation "
+            << "is cancelled." << endl;
+        return;
     }
 
-    Info<< "[Zermelo full] Reading velocity field U at time "
-        << velocityTimeName_ << '.' << endl;
+    Info<< "[Zermelo] Reading velocity field U at time " << velocityTime_
+        << '.' << endl;
     UPtr_.reset(new volVectorField(UHeader, mesh_));
     UInterpolatorPtr_.reset(new interpolationCellPoint<vector>(UPtr_()));
-
-    const volVectorField& U = UPtr_();
-    forAll(U.primitiveField(), celli)
-    {
-        maxFlowSpeed_ =
-            max(maxFlowSpeed_, planarSpeed(U.primitiveField()[celli]));
-    }
-    forAll(U.boundaryField(), patchi)
-    {
-        const fvPatchVectorField& Up = U.boundaryField()[patchi];
-        forAll(Up, facei)
-        {
-            maxFlowSpeed_ = max(maxFlowSpeed_, planarSpeed(Up[facei]));
-        }
-    }
-
-    Info<< "[Zermelo full] Maximum planar flow speed " << maxFlowSpeed_
-        << " m/s, device speed " << deviceSpeed_ << " m/s." << endl;
-    if (maxFlowSpeed_ >= deviceSpeed_)
-    {
-        Info<< "[Zermelo full] The flow is faster than the device in "
-            << "places; tracks against or across the strong flow are "
-            << "infeasible there." << endl;
-    }
-
-    return true;
 }
 
 
-bool ZermeloTrjFull::readBaselineKnots
+bool ZermeloTrjFull::readBaselineFile
 (
-    const fileName& vtkFile,
+    const fileName& baselineFile,
     std::vector<point>& knots,
-    std::string& reason
+    string& reason
 ) const
 {
-    knots.clear();
-    std::ifstream input(vtkFile.c_str());
-    if (!input)
+    std::vector<ZermeloTrajectory> trajectories;
+    if (!ZermeloTrajectoryReader::read(baselineFile, trajectories, reason))
     {
-        reason = "the file cannot be opened";
+        return false;
+    }
+    if (trajectories.size() != 1)
+    {
+        OStringStream message;
+        message << "expected one trajectory, found " << trajectories.size();
+        reason = message.str();
         return false;
     }
 
-    std::vector<point> points;
-    std::vector<std::vector<long>> lines;
-    std::string token;
-    while (input >> token)
+    const std::vector<point>& waypoints = trajectories[0].waypoints;
+    if (waypoints.size() < 2)
     {
-        if (token == "POINTS")
-        {
-            long count = -1;
-            std::string valueType;
-            if (!(input >> count >> valueType) || count < 0)
-            {
-                reason = "the POINTS header is invalid";
-                return false;
-            }
-            points.resize(count);
-            for (long pointi = 0; pointi < count; ++pointi)
-            {
-                scalar x, y, z;
-                if (!(input >> x >> y >> z))
-                {
-                    reason = "the POINTS section is incomplete";
-                    return false;
-                }
-                points[pointi] = point(x, y, z);
-            }
-        }
-        else if (token == "LINES")
-        {
-            long count = -1;
-            long totalSize = -1;
-            if (!(input >> count >> totalSize) || count < 0)
-            {
-                reason = "the LINES header is invalid";
-                return false;
-            }
-            for (long linei = 0; linei < count; ++linei)
-            {
-                long pointCount = -1;
-                if (!(input >> pointCount) || pointCount < 0)
-                {
-                    reason = "the LINES section is invalid";
-                    return false;
-                }
-                std::vector<long> pointIds(pointCount);
-                for (long pointi = 0; pointi < pointCount; ++pointi)
-                {
-                    if (!(input >> pointIds[pointi]))
-                    {
-                        reason = "the LINES section is incomplete";
-                        return false;
-                    }
-                }
-                lines.push_back(pointIds);
-            }
-        }
-        else if (token == "CELL_DATA" || token == "POINT_DATA")
-        {
-            break;
-        }
-    }
-
-    if (lines.size() != 1)
-    {
-        reason = "a single baseline trajectory is required";
-        return false;
-    }
-    if (lines[0].size() < 2)
-    {
-        reason = "the baseline trajectory has fewer than two knots";
+        reason = "the trajectory has fewer than two knots";
         return false;
     }
 
-    for (std::size_t knoti = 0; knoti < lines[0].size(); ++knoti)
+    const scalar knotTolerance = 1e3*geometryTolerance_;
+    for (std::size_t pointi = 0; pointi < waypoints.size(); ++pointi)
     {
-        const long id = lines[0][knoti];
-        if (id < 0 || static_cast<std::size_t>(id) >= points.size())
+        if (mag(waypoints[pointi].z() - routeHeight_) > knotTolerance)
         {
-            reason = "a baseline knot index is out of range";
+            OStringStream message;
+            message << "knot " << pointi << " is not in the route plane z="
+                << routeHeight_;
+            reason = message.str();
             return false;
         }
-        const point& knot = points[id];
-        if
-        (
-            !std::isfinite(knot.x())
-         || !std::isfinite(knot.y())
-         || !std::isfinite(knot.z())
-        )
-        {
-            reason = "a baseline knot is not finite";
-            return false;
-        }
-        if (mag(knot.z() - routeHeight_) > domainTolerance_)
-        {
-            reason =
-                "the baseline knots do not lie in the fixed route plane "
-                "(stale or variable-height baseline)";
-            return false;
-        }
-        knots.push_back(point(knot.x(), knot.y(), routeHeight_));
     }
-
-    const Point2 start2(startPoint_.x(), startPoint_.y());
-    const Point2 end2(endPoint_.x(), endPoint_.y());
-    if
-    (
-        bg::distance(Point2(knots.front().x(), knots.front().y()), start2)
-      > domainTolerance_
-     || bg::distance(Point2(knots.back().x(), knots.back().y()), end2)
-      > domainTolerance_
-    )
+    if (mag(waypoints.front() - startPoint_) > knotTolerance)
     {
-        knots.clear();
-        reason =
-            "its end knots do not match startPoint and endPoint "
-            "(stale baseline)";
+        OStringStream message;
+        message << "the trajectory starts at " << waypoints.front()
+            << " instead of startPoint " << startPoint_;
+        reason = message.str();
+        return false;
+    }
+    if (mag(waypoints.back() - endPoint_) > knotTolerance)
+    {
+        OStringStream message;
+        message << "the trajectory ends at " << waypoints.back()
+            << " instead of endPoint " << endPoint_;
+        reason = message.str();
         return false;
     }
 
+    knots = waypoints;
     return true;
 }
 
 
-bool ZermeloTrjFull::resolveBaseline
-(
-    const fileName& outputDir,
-    const ZermeloTrjNoFlow* baselineGenerator
-)
+bool ZermeloTrjFull::acquireBaselineKnots(std::vector<point>& knots) const
 {
-    baselineKnots_.clear();
+    knots.clear();
 
-    if (baselineGenerator)
+    if (baselineProvided_)
     {
-        baselineKnots_ = baselineGenerator->trajectoryWaypoints();
-        if (baselineKnots_.size() < 2)
+        Info<< "[Zermelo] Using the in-memory knots of the no-flow baseline "
+            << "computed in this run." << endl;
+        if (providedBaseline_.empty())
         {
-            baselineKnots_.clear();
             WarningInFunction
-                << "The ZermeloTrjNoFlow baseline generator found no route; "
-                << "the full Zermelo route is unavailable" << endl;
+                << "The no-flow baseline generator found no route from "
+                << "startPoint " << startPoint_ << " to endPoint "
+                << endPoint_ << "; the full Zermelo route is unavailable."
+                << endl;
             return false;
         }
-        Info<< "[Zermelo full] Reusing " << baselineKnots_.size()
-            << " in-memory knots of the ZermeloTrjNoFlow baseline." << endl;
+        knots = providedBaseline_;
         return true;
     }
 
-    Info<< "[Zermelo full] Checking " << outputDir
-        << " for a baseline no-flow trajectory." << endl;
-    // The lines file is preferred; the tracks file holds the same knots
-    fileName baselineFile(linesFileName(outputDir, ZermeloTrjNoFlow::suffix));
-    if (!isFile(baselineFile))
+    const word baselineSuffix("no-flow");
+    const fileName candidates[] =
     {
-        baselineFile = tracksFileName(outputDir, ZermeloTrjNoFlow::suffix);
-    }
-    if (isFile(baselineFile))
+        ZermeloTrajectoryWriter::linesFile(outputDir_, baselineSuffix),
+        ZermeloTrajectoryWriter::tracksFile(outputDir_, baselineSuffix)
+    };
+
+    Info<< "[Zermelo] Checking " << outputDir_
+        << " for an existing no-flow baseline trajectory." << endl;
+    for (label candidatei = 0; candidatei < 2; ++candidatei)
     {
-        std::string reason;
-        if (readBaselineKnots(baselineFile, baselineKnots_, reason))
+        if (!isFile(candidates[candidatei]))
         {
-            Info<< "[Zermelo full] Extracted " << baselineKnots_.size()
-                << " baseline knots from " << baselineFile << '.' << endl;
+            continue;
+        }
+
+        string reason;
+        if (readBaselineFile(candidates[candidatei], knots, reason))
+        {
+            Info<< "[Zermelo] Extracted " << knots.size()
+                << " baseline knots from " << candidates[candidatei]
+                << '.' << endl;
             return true;
         }
-        WarningInFunction
-            << "Ignoring invalid baseline no-flow trajectory file "
-            << baselineFile << ": " << reason.c_str() << endl;
+        Info<< "[Zermelo] Baseline file " << candidates[candidatei]
+            << " is not valid for this route: " << reason.c_str() << '.'
+            << endl;
     }
 
     if (!inputDict_.isDict("ZermeloTrjNoFlow"))
     {
         WarningInFunction
-            << "No valid baseline no-flow trajectory exists in " << outputDir
-            << " and the analysis dictionary has no ZermeloTrjNoFlow block; "
-            << "the full Zermelo route is unavailable" << endl;
+            << "No valid no-flow baseline trajectory exists in "
+            << outputDir_ << " and the analysis dictionary has no "
+            << "ZermeloTrjNoFlow block; the full Zermelo route is "
+            << "unavailable and no-flow calculations are not launched."
+            << endl;
         return false;
     }
 
-    Info<< "[Zermelo full] No valid baseline trajectory was found; "
-        << "invoking ZermeloTrjNoFlow to generate the visibility-graph "
-        << "baseline." << endl;
-    ZermeloTrjNoFlow baseline
+    Info<< "[Zermelo] No valid baseline found; launching ZermeloTrjNoFlow "
+        << "to generate the visibility-graph baseline." << endl;
+    ZermeloTrjNoFlow baselineGenerator
     (
         mesh_,
         inputDict_,
         inputDict_.subDict("ZermeloTrjNoFlow")
     );
-    baseline.generate
+    baselineGenerator.generate
     (
-        tracksFileName(outputDir, ZermeloTrjNoFlow::suffix),
-        linesFileName(outputDir, ZermeloTrjNoFlow::suffix)
+        ZermeloTrajectoryWriter::tracksFile(outputDir_, baselineSuffix),
+        ZermeloTrajectoryWriter::linesFile(outputDir_, baselineSuffix)
     );
 
-    // Reuse the in-memory knots instead of the serialized VTK output
-    baselineKnots_ = baseline.trajectoryWaypoints();
-    if (baselineKnots_.size() < 2)
+    knots = baselineGenerator.trajectoryWaypoints();
+    if (knots.empty())
     {
-        baselineKnots_.clear();
         WarningInFunction
-            << "The ZermeloTrjNoFlow baseline generator found no route; "
-            << "the full Zermelo route is unavailable" << endl;
+            << "The no-flow baseline generator found no route from "
+            << "startPoint " << startPoint_ << " to endPoint " << endPoint_
+            << "; the full Zermelo route is unavailable." << endl;
         return false;
     }
-    Info<< "[Zermelo full] Reusing " << baselineKnots_.size()
-        << " in-memory knots of the generated baseline." << endl;
+
+    Info<< "[Zermelo] Using " << knots.size() << " in-memory knots of the "
+        << "generated no-flow baseline." << endl;
+    return true;
+}
+
+
+bool ZermeloTrjFull::relocateKnot
+(
+    const Point2& knot,
+    Point2& relocated
+) const
+{
+    const scalar offset = 1e3*geometryTolerance_;
+    scalar bestDistance = GREAT;
+    bool found = false;
+
+    for
+    (
+        std::size_t polyi = 0;
+        polyi < bufferedObstacles_.size();
+        ++polyi
+    )
+    {
+        const Polygon2& polygon = bufferedObstacles_[polyi];
+        std::vector<const Polygon2::ring_type*> rings(1, &polygon.outer());
+        for
+        (
+            std::size_t ringi = 0;
+            ringi < polygon.inners().size();
+            ++ringi
+        )
+        {
+            rings.push_back(&polygon.inners()[ringi]);
+        }
+
+        for (std::size_t ringi = 0; ringi < rings.size(); ++ringi)
+        {
+            const Polygon2::ring_type& ring = *rings[ringi];
+            for (std::size_t edgei = 0; edgei + 1 < ring.size(); ++edgei)
+            {
+                const Point2 boundaryPoint =
+                    closestPointOnSegment(knot, ring[edgei], ring[edgei + 1]);
+                const scalar distance = bg::distance(knot, boundaryPoint);
+                if (distance >= bestDistance || !(distance > VSMALL))
+                {
+                    continue;
+                }
+
+                // Step slightly past the boundary, away from the interior
+                const Point2 candidate
+                (
+                    boundaryPoint.x()
+                  + offset*(boundaryPoint.x() - knot.x())/distance,
+                    boundaryPoint.y()
+                  + offset*(boundaryPoint.y() - knot.y())/distance
+                );
+                if (pointIsClear(candidate))
+                {
+                    bestDistance = distance;
+                    relocated = candidate;
+                    found = true;
+                }
+            }
+        }
+    }
+
+    return found;
+}
+
+
+bool ZermeloTrjFull::verifyBaseline
+(
+    const std::vector<point>& baseline,
+    std::vector<Point2>& knots
+) const
+{
+    knots.clear();
+    const scalar knotTolerance = 1e3*geometryTolerance_;
+    const Point2 start2(startPoint_.x(), startPoint_.y());
+    const Point2 end2(endPoint_.x(), endPoint_.y());
+
+    Info<< "[Zermelo] Baseline verification of " << baseline.size()
+        << " knots." << endl;
+    if (baseline.size() < 2)
+    {
+        WarningInFunction
+            << "The no-flow baseline has fewer than two knots; the full "
+            << "Zermelo route is unavailable." << endl;
+        return false;
+    }
+    if
+    (
+        mag(baseline.front() - startPoint_) > knotTolerance
+     || mag(baseline.back() - endPoint_) > knotTolerance
+    )
+    {
+        WarningInFunction
+            << "The no-flow baseline runs from " << baseline.front()
+            << " to " << baseline.back() << " instead of from startPoint "
+            << startPoint_ << " to endPoint " << endPoint_
+            << "; the full Zermelo route is unavailable." << endl;
+        return false;
+    }
+
+    // Ordered knots; coincident consecutive knots are merged
+    knots.push_back(start2);
+    for (std::size_t knoti = 1; knoti + 1 < baseline.size(); ++knoti)
+    {
+        const Point2 knot(baseline[knoti].x(), baseline[knoti].y());
+        if (bg::distance(knot, knots.back()) <= knotTolerance)
+        {
+            Info<< "[Zermelo] Baseline knot " << knoti
+                << " coincides with its predecessor and is merged." << endl;
+            continue;
+        }
+        knots.push_back(knot);
+    }
+    if (knots.size() > 1 && bg::distance(end2, knots.back()) <= knotTolerance)
+    {
+        Info<< "[Zermelo] The last intermediate baseline knot coincides "
+            << "with endPoint and is merged." << endl;
+        knots.back() = end2;
+    }
+    else
+    {
+        knots.push_back(end2);
+    }
+
+    const std::size_t nChecks = knots.size() + knots.size() - 1;
+    std::size_t completedChecks = 0;
+    label nextPercent = 0;
+    reportProgress("Baseline verification", 0, nChecks, nextPercent);
+
+    std::vector<bool> knotBlocked(knots.size(), false);
+    label blockedKnots = 0;
+    for (std::size_t knoti = 0; knoti < knots.size(); ++knoti)
+    {
+        vector2D velocity;
+        if (!sampleFlow(knots[knoti], velocity))
+        {
+            WarningInFunction
+                << "Baseline knot " << knoti << " at ("
+                << knots[knoti].x() << ' ' << knots[knoti].y() << ' '
+                << routeHeight_ << ") lies outside the CFD mesh where the "
+                << "flow is unknown." << endl;
+        }
+        if (!pointIsClear(knots[knoti]))
+        {
+            knotBlocked[knoti] = true;
+            ++blockedKnots;
+            WarningInFunction
+                << "Baseline knot " << knoti << " at ("
+                << knots[knoti].x() << ' ' << knots[knoti].y() << ' '
+                << routeHeight_ << ") lies inside an expanded obstacle; "
+                << "continuing the full-route optimisation." << endl;
+        }
+        reportProgress
+        (
+            "Baseline verification",
+            ++completedChecks,
+            nChecks,
+            nextPercent
+        );
+    }
+
+    label blockedSegments = 0;
+    for (std::size_t segmenti = 0; segmenti + 1 < knots.size(); ++segmenti)
+    {
+        if (!segmentIsClear(knots[segmenti], knots[segmenti + 1]))
+        {
+            ++blockedSegments;
+            WarningInFunction
+                << "Baseline segment " << segmenti << " between knots "
+                << segmenti << " and " << segmenti + 1 << " intersects an "
+                << "expanded obstacle interior; the flow-aware segment "
+                << "search will route around it." << endl;
+        }
+        reportProgress
+        (
+            "Baseline verification",
+            ++completedChecks,
+            nChecks,
+            nextPercent
+        );
+    }
+
+    // Knots inside expanded obstacles (e.g. collapsed no-flow knots) keep
+    // their position in the knot sequence at the nearest clear location
+    for (std::size_t knoti = 1; knoti + 1 < knots.size(); ++knoti)
+    {
+        if (!knotBlocked[knoti])
+        {
+            continue;
+        }
+
+        Point2 relocated;
+        if (!relocateKnot(knots[knoti], relocated))
+        {
+            Info<< "[Zermelo] Route unreachable: baseline knot " << knoti
+                << " cannot be moved out of the expanded obstacles." << endl;
+            return false;
+        }
+        WarningInFunction
+            << "Baseline knot " << knoti << " is moved by "
+            << bg::distance(knots[knoti], relocated)
+            << " m to the nearest clear point (" << relocated.x() << ' '
+            << relocated.y() << ' ' << routeHeight_ << ")." << endl;
+        knots[knoti] = relocated;
+    }
+
+    Info<< "[Zermelo] Baseline verification complete: " << knots.size()
+        << " knots, " << blockedKnots << " knots and " << blockedSegments
+        << " segments intersect expanded obstacles (reported as warnings)."
+        << endl;
     return true;
 }
 
@@ -559,68 +654,36 @@ bool ZermeloTrjFull::resolveBaseline
 bool ZermeloTrjFull::sampleFlow
 (
     const Point2& position,
-    vector& velocity
-) const
-{
-    label seedCelli = -1;
-    return sampleFlow(position, velocity, seedCelli);
-}
-
-
-bool ZermeloTrjFull::sampleFlow
-(
-    const Point2& position,
-    vector& velocity,
-    label& seedCelli
+    vector2D& velocity
 ) const
 {
     const point location(position.x(), position.y(), routeHeight_);
-    label celli = -1;
-    if (seedCelli >= 0)
+    point sampleLocation(location);
+    label celli = mesh_.findCell(sampleLocation);
+
+    // Route planes on a boundary (e.g. a free surface) are sampled just
+    // inside the mesh
+    const scalar offsets[] = {1e-8, 1e-6, 1e-4};
+    const scalar span = mag(mesh_.bounds().span());
+    for (label offseti = 0; offseti < 3 && celli < 0; ++offseti)
     {
-        // Walk from the cell of the previous sample along a track
-        celli = search_.findCell(location, seedCelli, false);
+        for (label signi = 0; signi < 2 && celli < 0; ++signi)
+        {
+            sampleLocation =
+                location
+              + vector(0, 0, (signi == 0 ? -1 : 1)*offsets[offseti]*span);
+            celli = mesh_.findCell(sampleLocation);
+        }
     }
+
     if (celli < 0)
     {
-        celli = search_.findCell(location);
-    }
-    if (celli >= 0)
-    {
-        seedCelli = celli;
-        velocity = UInterpolatorPtr_().interpolate(location, celli);
-        velocity.z() = 0;
-        return true;
-    }
-
-    // The route plane may coincide with a boundary (e.g. a free surface):
-    // accept locations on the boundary and evaluate the owner cell
-    const label facei = search_.findNearestBoundaryFace(location);
-    if (facei < 0)
-    {
-        return false;
-    }
-    const pointHit nearest =
-        mesh_.faces()[facei].nearestPoint(location, mesh_.points());
-    if (nearest.distance() > domainTolerance_)
-    {
+        velocity = vector2D(0, 0);
         return false;
     }
 
-    const label ownerCelli = mesh_.faceOwner()[facei];
-    // Shift slightly towards the owner-cell centre for the interpolation
-    const scalar inwardFraction = 1e-4;
-    const point inside =
-        (1 - inwardFraction)*location + inwardFraction*mesh_.C()[ownerCelli];
-    if (mesh_.pointInCell(inside, ownerCelli))
-    {
-        velocity = UInterpolatorPtr_().interpolate(inside, ownerCelli);
-    }
-    else
-    {
-        velocity = UPtr_()[ownerCelli];
-    }
-    velocity.z() = 0;
+    const vector U = UInterpolatorPtr_().interpolate(sampleLocation, celli);
+    velocity = vector2D(U.x(), U.y());
     return true;
 }
 
@@ -641,42 +704,42 @@ bool ZermeloTrjFull::edgeTravelTime
         return true;
     }
 
-    const scalar ex = dx/length;
-    const scalar ey = dy/length;
+    // Zermelo heading along a straight edge: the device heads into the
+    // cross flow so that its ground track stays on the edge; the ground
+    // speed g solves |g*direction - U| = deviceSpeed. The flow is unknown
+    // outside the CFD mesh, so edges leaving the mesh are not flyable.
+    const vector2D edgeDirection(dx/length, dy/length);
     const label nSamples =
         max(label(1), static_cast<label>(std::ceil(length/sampleSpacing_)));
     const scalar sampleLength = length/nSamples;
-    // Tracks whose ground speed drops below this limit are not flyable
-    const scalar minGroundSpeed = 1e-3*deviceSpeed_;
 
-    vector velocity;
-    label seedCelli = -1;
     for (label samplei = 0; samplei < nSamples; ++samplei)
     {
-        const scalar distance = (samplei + 0.5)*sampleLength;
+        const scalar fraction = (samplei + 0.5)/nSamples;
+        vector2D U;
         if
         (
             !sampleFlow
             (
-                Point2(start.x() + distance*ex, start.y() + distance*ey),
-                velocity,
-                seedCelli
+                Point2(start.x() + fraction*dx, start.y() + fraction*dy),
+                U
             )
         )
         {
             return false;
         }
-
-        // Flow components along and across the track
-        const scalar along = velocity.x()*ex + velocity.y()*ey;
-        const scalar across = velocity.y()*ex - velocity.x()*ey;
-        const scalar headingAlongSqr = sqr(deviceSpeed_) - sqr(across);
-        if (headingAlongSqr < 0)
+        const scalar alongFlow =
+            U.x()*edgeDirection.x() + U.y()*edgeDirection.y();
+        const scalar crossFlow =
+            U.x()*edgeDirection.y() - U.y()*edgeDirection.x();
+        const scalar discriminant = sqr(deviceSpeed_) - sqr(crossFlow);
+        if (discriminant < 0)
         {
             return false;
         }
-        const scalar groundSpeed = Foam::sqrt(headingAlongSqr) + along;
-        if (groundSpeed <= minGroundSpeed)
+
+        const scalar groundSpeed = alongFlow + Foam::sqrt(discriminant);
+        if (!(groundSpeed > SMALL*deviceSpeed_))
         {
             return false;
         }
@@ -696,10 +759,9 @@ bool ZermeloTrjFull::routeTravelTime
     travelTime = 0;
     for (std::size_t pointi = 1; pointi < route.size(); ++pointi)
     {
-        scalar edgeTime = 0;
+        scalar edgeTime;
         if (!edgeTravelTime(route[pointi - 1], route[pointi], edgeTime))
         {
-            travelTime = GREAT;
             return false;
         }
         travelTime += edgeTime;
@@ -713,398 +775,42 @@ scalar ZermeloTrjFull::trajectoryTravelTime
     const std::vector<point>& waypoints
 ) const
 {
+    if (!UInterpolatorPtr_.valid() || !(sampleSpacing_ > 0))
+    {
+        return ZermeloTrjGen::trajectoryTravelTime(waypoints);
+    }
+
     std::vector<Point2> route;
-    route.reserve(waypoints.size());
     for (std::size_t pointi = 0; pointi < waypoints.size(); ++pointi)
     {
         route.push_back(Point2(waypoints[pointi].x(), waypoints[pointi].y()));
     }
 
-    scalar travelTime = 0;
-    routeTravelTime(route, travelTime);
+    scalar travelTime;
+    if (!routeTravelTime(route, travelTime))
+    {
+        return GREAT;
+    }
     return travelTime;
 }
 
 
-void ZermeloTrjFull::verifyBaseline()
+bool ZermeloTrjFull::routeIsClear(const std::vector<Point2>& route) const
 {
-    const std::size_t nKnots = baselineKnots_.size();
-    relocatedKnots_.assign(nKnots, false);
-    const std::size_t totalChecks = 2*nKnots - 1;
-    std::size_t completedChecks = 0;
-    label nextPercent = 0;
-    label nKnotWarnings = 0;
-    label nSegmentWarnings = 0;
-
-    Info<< "[Zermelo full] Verifying " << nKnots << " baseline knots and "
-        << nKnots - 1 << " baseline segments against the expanded "
-        << "obstacles (minObstacleClearance " << minObstacleClearance_
-        << ")." << endl;
-    reportProgress
-    (
-        "Baseline verification",
-        completedChecks,
-        totalChecks,
-        nextPercent
-    );
-
-    vector velocity;
-    for (std::size_t knoti = 0; knoti < nKnots; ++knoti)
+    for (std::size_t pointi = 0; pointi < route.size(); ++pointi)
     {
-        const Point2 knot(baselineKnots_[knoti].x(), baselineKnots_[knoti].y());
-        Point2 relocated(knot);
-        if (!pointIsClear(knot))
+        if (!pointIsClear(route[pointi]))
         {
-            ++nKnotWarnings;
-            if (knoti == 0 || knoti + 1 == nKnots)
-            {
-                WarningInFunction
-                    << "The baseline " << (knoti == 0 ? "start" : "end")
-                    << " knot " << baselineKnots_[knoti] << " lies inside "
-                    << "an expanded obstacle; it is a fixed route endpoint "
-                    << "and cannot be moved" << endl;
-            }
-            else if (relocateKnot(knot, relocated))
-            {
-                const point relocatedKnot
-                (
-                    relocated.x(),
-                    relocated.y(),
-                    routeHeight_
-                );
-                if (bg::distance(knot, relocated) <= 2*domainTolerance_)
-                {
-                    // Round-off of a knot on the obstacle boundary (e.g.
-                    // from the serialized baseline) is not an intersection
-                    --nKnotWarnings;
-                    Info<< "[Zermelo full] Baseline knot " << label(knoti)
-                        << " lies on an expanded obstacle boundary within "
-                        << "the geometric tolerance; it is nudged to "
-                        << relocatedKnot << '.' << endl;
-                }
-                else
-                {
-                    WarningInFunction
-                        << "Baseline knot " << label(knoti) << " at "
-                        << baselineKnots_[knoti] << " lies inside an "
-                        << "expanded obstacle; it is moved to the nearest "
-                        << "clear position " << relocatedKnot << " and kept "
-                        << "as a mandatory route vertex" << endl;
-                }
-                baselineKnots_[knoti] = relocatedKnot;
-                relocatedKnots_[knoti] = true;
-            }
-            else
-            {
-                WarningInFunction
-                    << "Baseline knot " << label(knoti) << " at "
-                    << baselineKnots_[knoti] << " lies inside an expanded "
-                    << "obstacle and no clear position was found nearby; "
-                    << "it is kept unchanged" << endl;
-            }
+            return false;
         }
-        if (!sampleFlow(relocated, velocity))
-        {
-            WarningInFunction
-                << "Baseline knot " << label(knoti) << " at "
-                << baselineKnots_[knoti] << " lies outside the CFD domain; "
-                << "no flow data is available there" << endl;
-        }
-
-        ++completedChecks;
-        reportProgress
+        if
         (
-            "Baseline verification",
-            completedChecks,
-            totalChecks,
-            nextPercent
-        );
-    }
-
-    for (std::size_t segmenti = 0; segmenti + 1 < nKnots; ++segmenti)
-    {
-        const point& a = baselineKnots_[segmenti];
-        const point& b = baselineKnots_[segmenti + 1];
-        if (!segmentIsClear(Point2(a.x(), a.y()), Point2(b.x(), b.y())))
+            pointi > 0
+         && !segmentIsClear(route[pointi - 1], route[pointi])
+        )
         {
-            ++nSegmentWarnings;
-            WarningInFunction
-                << "Baseline segment " << label(segmenti) << " from " << a
-                << " to " << b << " enters the interior of an expanded "
-                << "obstacle; the flow-aware segment solver routes around "
-                << "it" << endl;
+            return false;
         }
-
-        ++completedChecks;
-        reportProgress
-        (
-            "Baseline verification",
-            completedChecks,
-            totalChecks,
-            nextPercent
-        );
-    }
-
-    Info<< "[Zermelo full] Baseline verification complete: "
-        << nKnotWarnings << " knot and " << nSegmentWarnings
-        << " segment warnings; continuing with the full route optimization."
-        << endl;
-}
-
-
-bool ZermeloTrjFull::relocateKnot
-(
-    const Point2& knot,
-    Point2& relocated
-) const
-{
-    std::vector<std::pair<scalar, Point2>> candidates;
-    for (std::size_t polyi = 0; polyi < bufferedObstacles_.size(); ++polyi)
-    {
-        const Polygon2& polygon = bufferedObstacles_[polyi];
-        appendClosestRingPoints(knot, polygon.outer(), candidates);
-        for (std::size_t ringi = 0; ringi < polygon.inners().size(); ++ringi)
-        {
-            appendClosestRingPoints(knot, polygon.inners()[ringi], candidates);
-        }
-    }
-    std::sort
-    (
-        candidates.begin(),
-        candidates.end(),
-        [](const std::pair<scalar, Point2>& a, const std::pair<scalar, Point2>& b)
-        {
-            return a.first < b.first;
-        }
-    );
-
-    vector velocity;
-    for (std::size_t candidatei = 0; candidatei < candidates.size(); ++candidatei)
-    {
-        const scalar distance = candidates[candidatei].first;
-        const Point2& boundaryPoint = candidates[candidatei].second;
-        Point2 trial(boundaryPoint);
-        if (distance > VSMALL)
-        {
-            // Step just outside the boundary, away from the knot
-            const scalar shift = domainTolerance_/distance;
-            trial = Point2
-            (
-                boundaryPoint.x() + shift*(boundaryPoint.x() - knot.x()),
-                boundaryPoint.y() + shift*(boundaryPoint.y() - knot.y())
-            );
-        }
-        if (pointIsClear(trial) && sampleFlow(trial, velocity))
-        {
-            relocated = trial;
-            return true;
-        }
-    }
-
-    return false;
-}
-
-
-bool ZermeloTrjFull::solveSegmentInCorridor
-(
-    const Point2& start,
-    const Point2& end,
-    const scalar halfWidth,
-    const label nAcross,
-    std::vector<Point2>& path,
-    label& nNodes
-) const
-{
-    path.clear();
-    const scalar length = bg::distance(start, end);
-    const scalar ex = (end.x() - start.x())/length;
-    const scalar ey = (end.y() - start.y())/length;
-
-    // Graph vertices: the two knots, obstacle vertices of the corridor and
-    // flow-sampling points of a lattice aligned with the baseline segment.
-    // Knots and obstacle vertices are connected to every visible vertex,
-    // flow-sampling points to visible vertices within neighbourRadius.
-    std::vector<Point2> nodes;
-    std::vector<bool> unlimitedLinks;
-    nodes.push_back(start);
-    unlimitedLinks.push_back(true);
-    nodes.push_back(end);
-    unlimitedLinks.push_back(true);
-
-    vector velocity;
-    for (std::size_t polyi = 0; polyi < bufferedObstacles_.size(); ++polyi)
-    {
-        const Polygon2::ring_type& ring = bufferedObstacles_[polyi].outer();
-        for (std::size_t pointi = 0; pointi + 1 < ring.size(); ++pointi)
-        {
-            const Point2& candidate = ring[pointi];
-            const scalar along =
-                (candidate.x() - start.x())*ex + (candidate.y() - start.y())*ey;
-            const scalar across =
-                (candidate.y() - start.y())*ex - (candidate.x() - start.x())*ey;
-            if
-            (
-                along >= -halfWidth
-             && along <= length + halfWidth
-             && mag(across) <= halfWidth
-             && pointIsClear(candidate)
-             && sampleFlow(candidate, velocity)
-            )
-            {
-                nodes.push_back(candidate);
-                unlimitedLinks.push_back(true);
-            }
-        }
-    }
-
-    const label nAlong = nFlowSamplesAlong_;
-    const scalar alongSpacing = length/(nAlong + 1);
-    const scalar acrossSpacing = 2*halfWidth/(nAcross - 1);
-    for (label alongi = 0; alongi <= nAlong + 1; ++alongi)
-    {
-        for (label acrossi = 0; acrossi < nAcross; ++acrossi)
-        {
-            const scalar along = alongi*alongSpacing;
-            const scalar across = -halfWidth + acrossi*acrossSpacing;
-            if
-            (
-                (alongi == 0 || alongi == nAlong + 1)
-             && mag(across) < 0.5*acrossSpacing
-            )
-            {
-                // Coincides with a knot
-                continue;
-            }
-
-            const Point2 candidate
-            (
-                start.x() + along*ex - across*ey,
-                start.y() + along*ey + across*ex
-            );
-            if (pointIsClear(candidate) && sampleFlow(candidate, velocity))
-            {
-                nodes.push_back(candidate);
-                unlimitedLinks.push_back(false);
-            }
-        }
-    }
-
-    nNodes = nodes.size();
-    const scalar neighbourRadius =
-        neighbourRadiusFactor_*max(alongSpacing, acrossSpacing);
-    // Admissible A* heuristic: no track is faster than the device speed
-    // plus the largest flow speed
-    const scalar maxGroundSpeed = deviceSpeed_ + maxFlowSpeed_;
-
-    std::vector<scalar> travelTimes
-    (
-        nNodes,
-        std::numeric_limits<scalar>::max()
-    );
-    std::vector<label> previous(nNodes, -1);
-    std::vector<bool> visited(nNodes, false);
-    std::priority_queue
-    <
-        QueueEntry,
-        std::vector<QueueEntry>,
-        QueueEntryGreater
-    > queue;
-
-    travelTimes[0] = 0;
-    queue.push(QueueEntry{length/maxGroundSpeed, 0, 0});
-
-    while (!queue.empty())
-    {
-        const QueueEntry current = queue.top();
-        queue.pop();
-
-        if (visited[current.node])
-        {
-            continue;
-        }
-        visited[current.node] = true;
-        if (current.node == 1)
-        {
-            break;
-        }
-
-        const Point2& currentPoint = nodes[current.node];
-        for (label nodei = 0; nodei < nNodes; ++nodei)
-        {
-            if (nodei == current.node || visited[nodei])
-            {
-                continue;
-            }
-
-            const scalar distance = bg::distance(currentPoint, nodes[nodei]);
-            if
-            (
-                !unlimitedLinks[current.node]
-             && !unlimitedLinks[nodei]
-             && distance > neighbourRadius
-            )
-            {
-                continue;
-            }
-
-            // Skip the expensive checks if even the fastest possible
-            // connection cannot improve the candidate
-            if
-            (
-                current.timeFromStart + distance/maxGroundSpeed
-             >= travelTimes[nodei]
-            )
-            {
-                continue;
-            }
-
-            scalar edgeTime = 0;
-            if
-            (
-                !segmentIsClear(currentPoint, nodes[nodei])
-             || !edgeTravelTime(currentPoint, nodes[nodei], edgeTime)
-            )
-            {
-                continue;
-            }
-
-            const scalar candidateTime = current.timeFromStart + edgeTime;
-            if (candidateTime < travelTimes[nodei])
-            {
-                travelTimes[nodei] = candidateTime;
-                previous[nodei] = current.node;
-                const scalar heuristic =
-                    bg::distance(nodes[nodei], end)/maxGroundSpeed;
-                queue.push
-                (
-                    QueueEntry{candidateTime + heuristic, candidateTime, nodei}
-                );
-            }
-        }
-    }
-
-    if (!visited[1])
-    {
-        return false;
-    }
-
-    std::vector<label> reversePath;
-    for (label nodei = 1; nodei >= 0; nodei = previous[nodei])
-    {
-        reversePath.push_back(nodei);
-        if (nodei == 0)
-        {
-            break;
-        }
-    }
-    if (reversePath.empty() || reversePath.back() != 0)
-    {
-        return false;
-    }
-
-    for (std::size_t i = reversePath.size(); i > 0; --i)
-    {
-        path.push_back(nodes[reversePath[i - 1]]);
     }
     return true;
 }
@@ -1112,48 +818,269 @@ bool ZermeloTrjFull::solveSegmentInCorridor
 
 bool ZermeloTrjFull::solveSegment
 (
-    const label segmenti,
     const Point2& start,
     const Point2& end,
+    const std::size_t segmenti,
+    const std::size_t nSegments,
     std::vector<Point2>& path
 ) const
 {
-    const scalar length = bg::distance(start, end);
-    scalar halfWidth = max(corridorWidthRatio_*length, 10*domainTolerance_);
-    label nAcross = nFlowSamplesAcross_;
-
-    for (label attempti = 0; attempti <= maxCorridorExpansions_; ++attempti)
+    path.clear();
+    const scalar dx = end.x() - start.x();
+    const scalar dy = end.y() - start.y();
+    const scalar length = Foam::sqrt(dx*dx + dy*dy);
+    if (length <= geometryTolerance_)
     {
-        label nNodes = 0;
-        if (solveSegmentInCorridor(start, end, halfWidth, nAcross, path, nNodes))
-        {
-            scalar segmentTime = 0;
-            routeTravelTime(path, segmentTime);
-            scalar straightTime = 0;
-            const bool straightFeasible =
-                segmentIsClear(start, end)
-             && edgeTravelTime(start, end, straightTime);
+        path.push_back(start);
+        path.push_back(end);
+        return true;
+    }
 
-            Info<< "[Zermelo full] Segment " << segmenti << ": length "
-                << length << " m, " << nNodes << " graph vertices, corridor "
-                << "half-width " << halfWidth << " m, TTF " << segmentTime
-                << " s with " << path.size() << " waypoints (straight "
-                << "baseline segment ";
-            if (straightFeasible)
+    // Local frame of the knot segment
+    const vector2D along(dx/length, dy/length);
+    const vector2D across(-along.y(), along.x());
+    const scalar alongSpacing = length/flowSamplesAlong_;
+
+    scalar directTime = 0;
+    const bool directFeasible =
+        segmentIsClear(start, end) && edgeTravelTime(start, end, directTime);
+
+    label previousNodeCount = -1;
+    for (label attempt = 0; attempt < corridorAttempts; ++attempt)
+    {
+        // A widened corridor keeps the lattice spacing and adds lines
+        const label widening = 1 << attempt;
+        const scalar halfWidth = corridorHalfWidthRatio_*length*widening;
+        const label acrossLines = (flowSamplesAcross_ - 1)*widening + 1;
+        const scalar acrossSpacing =
+            acrossLines > 1
+          ? 2*halfWidth/(acrossLines - 1)
+          : halfWidth;
+        const scalar connectionRadius =
+            connectionRadiusFactor*max(alongSpacing, acrossSpacing);
+
+        // Graph vertices: the two knots, flow-sampling points and the
+        // obstacle vertices inside the corridor
+        std::vector<Point2> nodes;
+        nodes.push_back(start);
+        nodes.push_back(end);
+
+        label flowNodes = 0;
+        for (label alongi = -1; alongi <= flowSamplesAlong_ + 1; ++alongi)
+        {
+            for (label acrossi = 0; acrossi < acrossLines; ++acrossi)
             {
-                Info<< "TTF " << straightTime << " s)." << endl;
+                const scalar s = alongi*alongSpacing;
+                const scalar t =
+                    acrossLines > 1
+                  ? -halfWidth + acrossi*acrossSpacing
+                  : 0;
+                const Point2 candidate
+                (
+                    start.x() + s*along.x() + t*across.x(),
+                    start.y() + s*along.y() + t*across.y()
+                );
+                vector2D velocity;
+                if
+                (
+                    bg::distance(candidate, start) <= geometryTolerance_
+                 || bg::distance(candidate, end) <= geometryTolerance_
+                 || !pointIsClear(candidate)
+                 || !sampleFlow(candidate, velocity)
+                )
+                {
+                    continue;
+                }
+                nodes.push_back(candidate);
+                ++flowNodes;
+            }
+        }
+
+        Box2 corridorEnvelope;
+        {
+            bg::model::multi_point<Point2> corners;
+            const scalar sValues[] = {-alongSpacing, length + alongSpacing};
+            const scalar tValues[] = {-halfWidth, halfWidth};
+            for (label si = 0; si < 2; ++si)
+            {
+                for (label ti = 0; ti < 2; ++ti)
+                {
+                    corners.push_back
+                    (
+                        Point2
+                        (
+                            start.x() + sValues[si]*along.x()
+                          + tValues[ti]*across.x(),
+                            start.y() + sValues[si]*along.y()
+                          + tValues[ti]*across.y()
+                        )
+                    );
+                }
+            }
+            bg::envelope(corners, corridorEnvelope);
+        }
+
+        label obstacleNodes = 0;
+        for
+        (
+            std::size_t polyi = 0;
+            polyi < bufferedObstacles_.size();
+            ++polyi
+        )
+        {
+            if (!bg::intersects(corridorEnvelope, bufferedEnvelopes_[polyi]))
+            {
+                continue;
+            }
+
+            const Polygon2::ring_type& ring = bufferedObstacles_[polyi].outer();
+            for (std::size_t pointi = 0; pointi + 1 < ring.size(); ++pointi)
+            {
+                const Point2& candidate = ring[pointi];
+                const scalar rx = candidate.x() - start.x();
+                const scalar ry = candidate.y() - start.y();
+                const scalar s = rx*along.x() + ry*along.y();
+                const scalar t = rx*across.x() + ry*across.y();
+                if
+                (
+                    s < -alongSpacing
+                 || s > length + alongSpacing
+                 || mag(t) > halfWidth
+                 || bg::distance(candidate, start) <= geometryTolerance_
+                 || bg::distance(candidate, end) <= geometryTolerance_
+                 || !pointIsClear(candidate)
+                )
+                {
+                    continue;
+                }
+                nodes.push_back(candidate);
+                ++obstacleNodes;
+            }
+        }
+
+        const label nodeCount = nodes.size();
+        if (nodeCount == previousNodeCount)
+        {
+            Info<< "[Zermelo] Segment " << segmenti + 1 << '/' << nSegments
+                << ": the widened corridor adds no flow-sampling points "
+                << "inside the CFD mesh." << endl;
+            break;
+        }
+        previousNodeCount = nodeCount;
+
+        Info<< "[Zermelo] Segment " << segmenti + 1 << '/' << nSegments
+            << ": local flow-aware graph with " << nodeCount
+            << " vertices (" << flowNodes << " flow samples, "
+            << obstacleNodes << " obstacle vertices), corridor half width "
+            << halfWidth << " m." << endl;
+
+        // Dijkstra search for the minimum travel time; edges are directed
+        // because the flow makes the travel time direction dependent
+        std::vector<scalar> travelTimes
+        (
+            nodeCount,
+            std::numeric_limits<scalar>::max()
+        );
+        std::vector<label> previous(nodeCount, -1);
+        std::vector<bool> settled(nodeCount, false);
+        std::priority_queue
+        <
+            SegmentQueueEntry,
+            std::vector<SegmentQueueEntry>,
+            SegmentQueueEntryGreater
+        > queue;
+
+        travelTimes[0] = 0;
+        queue.push(SegmentQueueEntry{0, 0});
+        while (!queue.empty())
+        {
+            const SegmentQueueEntry current = queue.top();
+            queue.pop();
+            if (settled[current.node])
+            {
+                continue;
+            }
+            settled[current.node] = true;
+            if (current.node == 1)
+            {
+                break;
+            }
+
+            for (label nodei = 0; nodei < nodeCount; ++nodei)
+            {
+                if (nodei == current.node || settled[nodei])
+                {
+                    continue;
+                }
+
+                const bool knotEdge = current.node == 0 || nodei == 1;
+                if
+                (
+                    !knotEdge
+                 && bg::distance(nodes[current.node], nodes[nodei])
+                  > connectionRadius
+                )
+                {
+                    continue;
+                }
+
+                scalar edgeTime;
+                if
+                (
+                    !segmentIsClear(nodes[current.node], nodes[nodei])
+                 || !edgeTravelTime(nodes[current.node], nodes[nodei], edgeTime)
+                )
+                {
+                    continue;
+                }
+                const scalar candidateTime = current.travelTime + edgeTime;
+                if (candidateTime >= travelTimes[nodei])
+                {
+                    continue;
+                }
+
+                travelTimes[nodei] = candidateTime;
+                previous[nodei] = current.node;
+                queue.push(SegmentQueueEntry{candidateTime, nodei});
+            }
+        }
+
+        if (settled[1])
+        {
+            std::vector<label> reversePath;
+            for (label nodei = 1; nodei >= 0; nodei = previous[nodei])
+            {
+                reversePath.push_back(nodei);
+            }
+            for
+            (
+                std::vector<label>::const_reverse_iterator iter =
+                    reversePath.rbegin();
+                iter != reversePath.rend();
+                ++iter
+            )
+            {
+                path.push_back(nodes[*iter]);
+            }
+
+            Info<< "[Zermelo] Segment " << segmenti + 1 << '/' << nSegments
+                << " solved: TTF " << travelTimes[1] << " s over "
+                << path.size() - 1 << " edges";
+            if (directFeasible)
+            {
+                Info<< " (direct baseline segment " << directTime << " s)";
             }
             else
             {
-                Info<< "is not flyable)." << endl;
+                Info<< " (direct baseline segment is not flyable)";
             }
+            Info<< '.' << endl;
             return true;
         }
 
-        Info<< "[Zermelo full] Segment " << segmenti << ": no feasible "
-            << "wind-corrected connection in the corridor of half-width "
-            << halfWidth << " m (" << nNodes << " graph vertices)";
-        if (attempti < maxCorridorExpansions_)
+        Info<< "[Zermelo] Segment " << segmenti + 1 << '/' << nSegments
+            << ": no feasible wind-corrected connection in the corridor";
+        if (attempt + 1 < corridorAttempts)
         {
             Info<< "; widening the corridor." << endl;
         }
@@ -1161,189 +1088,218 @@ bool ZermeloTrjFull::solveSegment
         {
             Info<< '.' << endl;
         }
-
-        halfWidth *= 2;
-        nAcross = 2*(nAcross - 1) + 1;
     }
 
     return false;
 }
 
 
-void ZermeloTrjFull::optimiseCurve
+void ZermeloTrjFull::optimizeCurve
 (
     std::vector<Point2>& route,
     std::vector<bool>& fixed
 ) const
 {
     std::vector<scalar> edgeTimes(route.size() - 1, 0);
-    scalar initialTime = 0;
     for (std::size_t edgei = 0; edgei + 1 < route.size(); ++edgei)
     {
         if (!edgeTravelTime(route[edgei], route[edgei + 1], edgeTimes[edgei]))
         {
-            Info<< "[Zermelo full] Curve optimization skipped: the combined "
-                << "route is not flyable." << endl;
+            Info<< "[Zermelo] Curve optimisation skipped: the combined "
+                << "route has an infeasible edge." << endl;
             return;
         }
-        initialTime += edgeTimes[edgei];
     }
 
-    label nFixed = 0;
+    const scalar initialTime = sumOf(edgeTimes);
+    const scalar timeTolerance = 1e-9*max(initialTime, VSMALL);
+    const scalar minStep = max(0.1*sampleSpacing_, 1e3*geometryTolerance_);
+    label fixedCount = 0;
     for (std::size_t pointi = 0; pointi < fixed.size(); ++pointi)
     {
-        nFixed += fixed[pointi] ? 1 : 0;
+        fixedCount += fixed[pointi] ? 1 : 0;
     }
-    Info<< "[Zermelo full] Curve optimization started: " << route.size()
-        << " waypoints, " << nFixed << " fixed baseline knots, TTF "
-        << initialTime << " s." << endl;
+    Info<< "[Zermelo] Curve optimisation: global TTF minimisation over "
+        << route.size() << " vertices with " << fixedCount
+        << " fixed baseline knots; initial TTF " << initialTime << " s."
+        << endl;
 
-    static const label nDirections = 8;
-    scalar totalTime = initialTime;
-
-    for (label leveli = 0; leveli <= curveRefinementLevels_; ++leveli)
+    // Shortcuts between vertices of the same knot interval; knots are never
+    // skipped
     {
-        if (leveli > 0)
+        std::vector<Point2> shortRoute(1, route[0]);
+        std::vector<bool> shortFixed(1, fixed[0]);
+        std::vector<scalar> shortTimes;
+        std::size_t pointi = 0;
+        while (pointi + 1 < route.size())
         {
-            // Refine: split long edges to give the curve more freedom
-            std::vector<Point2> refined(1, route.front());
-            std::vector<bool> refinedFixed(1, fixed.front());
-            std::vector<scalar> refinedTimes;
+            std::size_t nextKnot = pointi + 1;
+            while (!fixed[nextKnot])
+            {
+                ++nextKnot;
+            }
+
+            std::size_t target = pointi + 1;
+            scalar targetTime = edgeTimes[pointi];
+            for
+            (
+                std::size_t candidate = nextKnot;
+                candidate > pointi + 1;
+                --candidate
+            )
+            {
+                scalar pathTime = 0;
+                for (std::size_t edgei = pointi; edgei < candidate; ++edgei)
+                {
+                    pathTime += edgeTimes[edgei];
+                }
+                scalar directTime;
+                if
+                (
+                    segmentIsClear(route[pointi], route[candidate])
+                 && edgeTravelTime(route[pointi], route[candidate], directTime)
+                 && directTime < pathTime - timeTolerance
+                )
+                {
+                    target = candidate;
+                    targetTime = directTime;
+                    break;
+                }
+            }
+
+            shortRoute.push_back(route[target]);
+            shortFixed.push_back(fixed[target]);
+            shortTimes.push_back(targetTime);
+            pointi = target;
+        }
+
+        route.swap(shortRoute);
+        fixed.swap(shortFixed);
+        edgeTimes.swap(shortTimes);
+        Info<< "[Zermelo] Curve optimisation shortcuts: " << route.size()
+            << " vertices, TTF " << sumOf(edgeTimes) << " s." << endl;
+    }
+
+    label nextPercent = 0;
+    reportProgress
+    (
+        "Curve optimisation",
+        0,
+        curveRefinementLevels_ + 1,
+        nextPercent,
+        1
+    );
+
+    static const scalar directions[8][2] =
+    {
+        {1, 0}, {0.70710678118654752, 0.70710678118654752},
+        {0, 1}, {-0.70710678118654752, 0.70710678118654752},
+        {-1, 0}, {-0.70710678118654752, -0.70710678118654752},
+        {0, -1}, {0.70710678118654752, -0.70710678118654752}
+    };
+
+    for (label level = 0; level <= curveRefinementLevels_; ++level)
+    {
+        // Subdivision gives the curve freedom to bend with the flow
+        if (level > 0)
+        {
+            std::vector<Point2> fineRoute(1, route[0]);
+            std::vector<bool> fineFixed(1, fixed[0]);
+            std::vector<scalar> fineTimes;
             for (std::size_t edgei = 0; edgei + 1 < route.size(); ++edgei)
             {
                 const Point2& a = route[edgei];
                 const Point2& b = route[edgei + 1];
                 const Point2 middle(0.5*(a.x() + b.x()), 0.5*(a.y() + b.y()));
-                scalar firstTime = 0;
-                scalar secondTime = 0;
+                scalar firstTime, secondTime;
+                vector2D velocity;
                 if
                 (
-                    bg::distance(a, b) > 2*sampleSpacing_
+                    route.size() + fineRoute.size() - 1 - edgei
+                  < maxCurveVertices
+                 && bg::distance(a, b) > 2*sampleSpacing_
+                 && sampleFlow(middle, velocity)
                  && edgeTravelTime(a, middle, firstTime)
                  && edgeTravelTime(middle, b, secondTime)
-                 && segmentIsClear(a, middle)
-                 && segmentIsClear(middle, b)
                 )
                 {
-                    refined.push_back(middle);
-                    refinedFixed.push_back(false);
-                    refinedTimes.push_back(firstTime);
-                    refinedTimes.push_back(secondTime);
+                    fineRoute.push_back(middle);
+                    fineFixed.push_back(false);
+                    fineTimes.push_back(firstTime);
+                    fineTimes.push_back(secondTime);
                 }
                 else
                 {
-                    refinedTimes.push_back(edgeTimes[edgei]);
+                    fineTimes.push_back(edgeTimes[edgei]);
                 }
-                refined.push_back(b);
-                refinedFixed.push_back(fixed[edgei + 1]);
+                fineRoute.push_back(b);
+                fineFixed.push_back(fixed[edgei + 1]);
             }
-            route.swap(refined);
-            fixed.swap(refinedFixed);
-            edgeTimes.swap(refinedTimes);
+            route.swap(fineRoute);
+            fixed.swap(fineFixed);
+            edgeTimes.swap(fineTimes);
         }
 
-        scalar routeLength = 0;
-        totalTime = 0;
-        for (std::size_t edgei = 0; edgei < edgeTimes.size(); ++edgei)
+        std::vector<scalar> steps(route.size(), 0);
+        for (std::size_t pointi = 1; pointi + 1 < route.size(); ++pointi)
         {
-            routeLength += bg::distance(route[edgei], route[edgei + 1]);
-            totalTime += edgeTimes[edgei];
-        }
-
-        scalar step = 0.25*routeLength/max(label(1), label(edgeTimes.size()));
-        const scalar minStep = max(1e-3*step, 10*geometryTolerance_);
-        label nextPercent = 0;
-        label iteri = 0;
-        OStringStream stage;
-        stage << "Curve optimization level " << leveli << '/'
-            << curveRefinementLevels_ << " iterations";
-        reportProgress
-        (
-            stage.str().c_str(),
-            0,
-            curveIterations_,
-            nextPercent
-        );
-
-        for (; iteri < curveIterations_ && step >= minStep; ++iteri)
-        {
-            bool improved = false;
-            const scalar improvementTolerance = 1e-9*totalTime;
-
-            // Drop free waypoints whose removal does not increase the TTF
-            for (std::size_t pointi = 1; pointi + 1 < route.size();)
-            {
-                const scalar currentTime =
-                    edgeTimes[pointi - 1] + edgeTimes[pointi];
-                scalar shortcutTime = 0;
-                if
+            steps[pointi] =
+                0.25
+               *min
                 (
-                    !fixed[pointi]
-                 && edgeTravelTime
-                    (
-                        route[pointi - 1],
-                        route[pointi + 1],
-                        shortcutTime
-                    )
-                 && shortcutTime <= currentTime + improvementTolerance
-                 && segmentIsClear(route[pointi - 1], route[pointi + 1])
-                )
-                {
-                    route.erase(route.begin() + pointi);
-                    fixed.erase(fixed.begin() + pointi);
-                    edgeTimes.erase(edgeTimes.begin() + pointi);
-                    edgeTimes[pointi - 1] = shortcutTime;
-                    if (shortcutTime < currentTime - improvementTolerance)
-                    {
-                        improved = true;
-                    }
-                    continue;
-                }
-                ++pointi;
-            }
+                    bg::distance(route[pointi - 1], route[pointi]),
+                    bg::distance(route[pointi], route[pointi + 1])
+                );
+        }
 
-            // Move free waypoints to reduce the TTF of their two tracks
-            vector velocity;
+        label sweep = 0;
+        for (; sweep < optimizationIterations_; ++sweep)
+        {
+            bool active = false;
+
+            // Pattern-search relaxation of the free vertices
             for (std::size_t pointi = 1; pointi + 1 < route.size(); ++pointi)
             {
-                if (fixed[pointi])
+                if (fixed[pointi] || steps[pointi] < minStep)
                 {
                     continue;
                 }
+                active = true;
 
+                const Point2& before = route[pointi - 1];
+                const Point2& after = route[pointi + 1];
                 scalar bestTime =
-                    edgeTimes[pointi - 1] + edgeTimes[pointi]
-                  - improvementTolerance;
-                Point2 bestPoint(route[pointi]);
-                scalar bestFirstTime = 0;
-                scalar bestSecondTime = 0;
+                    edgeTimes[pointi - 1] + edgeTimes[pointi] - timeTolerance;
                 bool moved = false;
-                for (label directioni = 0; directioni < nDirections; ++directioni)
+                Point2 bestPoint(route[pointi]);
+                scalar bestFirst = 0;
+                scalar bestSecond = 0;
+                for (label directioni = 0; directioni < 8; ++directioni)
                 {
-                    const scalar angle =
-                        constant::mathematical::twoPi*directioni/nDirections;
                     const Point2 candidate
                     (
-                        route[pointi].x() + step*std::cos(angle),
-                        route[pointi].y() + step*std::sin(angle)
+                        route[pointi].x()
+                      + steps[pointi]*directions[directioni][0],
+                        route[pointi].y()
+                      + steps[pointi]*directions[directioni][1]
                     );
-                    scalar firstTime = 0;
-                    scalar secondTime = 0;
+                    scalar firstTime, secondTime;
+                    vector2D velocity;
                     if
                     (
                         pointIsClear(candidate)
                      && sampleFlow(candidate, velocity)
-                     && edgeTravelTime(route[pointi - 1], candidate, firstTime)
-                     && edgeTravelTime(candidate, route[pointi + 1], secondTime)
+                     && segmentIsClear(before, candidate)
+                     && segmentIsClear(candidate, after)
+                     && edgeTravelTime(before, candidate, firstTime)
+                     && edgeTravelTime(candidate, after, secondTime)
                      && firstTime + secondTime < bestTime
-                     && segmentIsClear(route[pointi - 1], candidate)
-                     && segmentIsClear(candidate, route[pointi + 1])
                     )
                     {
                         bestTime = firstTime + secondTime;
                         bestPoint = candidate;
-                        bestFirstTime = firstTime;
-                        bestSecondTime = secondTime;
+                        bestFirst = firstTime;
+                        bestSecond = secondTime;
                         moved = true;
                     }
                 }
@@ -1351,46 +1307,70 @@ void ZermeloTrjFull::optimiseCurve
                 if (moved)
                 {
                     route[pointi] = bestPoint;
-                    edgeTimes[pointi - 1] = bestFirstTime;
-                    edgeTimes[pointi] = bestSecondTime;
-                    improved = true;
+                    edgeTimes[pointi - 1] = bestFirst;
+                    edgeTimes[pointi] = bestSecond;
+                }
+                else
+                {
+                    steps[pointi] *= 0.5;
                 }
             }
 
-            totalTime = 0;
-            for (std::size_t edgei = 0; edgei < edgeTimes.size(); ++edgei)
+            // Free vertices that no longer pay off are removed
+            for (std::size_t pointi = 1; pointi + 1 < route.size(); )
             {
-                totalTime += edgeTimes[edgei];
+                scalar directTime;
+                if
+                (
+                    !fixed[pointi]
+                 && segmentIsClear(route[pointi - 1], route[pointi + 1])
+                 && edgeTravelTime
+                    (
+                        route[pointi - 1],
+                        route[pointi + 1],
+                        directTime
+                    )
+                 && directTime
+                  < edgeTimes[pointi - 1] + edgeTimes[pointi] - timeTolerance
+                )
+                {
+                    route.erase(route.begin() + pointi);
+                    fixed.erase(fixed.begin() + pointi);
+                    steps.erase(steps.begin() + pointi);
+                    edgeTimes[pointi - 1] = directTime;
+                    edgeTimes.erase(edgeTimes.begin() + pointi);
+                }
+                else
+                {
+                    ++pointi;
+                }
             }
-            if (!improved)
+
+            if (!active)
             {
-                step *= 0.5;
+                break;
             }
-            reportProgress
-            (
-                stage.str().c_str(),
-                iteri + 1,
-                curveIterations_,
-                nextPercent
-            );
         }
 
-        Info<< "[Zermelo full] Curve optimization level " << leveli
-            << (step < minStep ? " converged" : " stopped") << " after "
-            << iteri << " iterations: " << route.size() << " waypoints, "
-            << "TTF " << totalTime << " s." << endl;
+        Info<< "[Zermelo] Curve optimisation level " << level << '/'
+            << curveRefinementLevels_ << ": " << route.size()
+            << " vertices, TTF " << sumOf(edgeTimes) << " s after "
+            << sweep << " sweeps." << endl;
+        reportProgress
+        (
+            "Curve optimisation",
+            level + 1,
+            curveRefinementLevels_ + 1,
+            nextPercent,
+            1
+        );
     }
 
-    Info<< "[Zermelo full] Curve optimization complete: TTF "
-        << initialTime << " s -> " << totalTime << " s";
-    if (initialTime > VSMALL)
-    {
-        const scalar reduction =
-            max(scalar(0), 100*(initialTime - totalTime)/initialTime);
-        Info<< " (" << (reduction < 1e-6 ? scalar(0) : reduction)
-            << "% reduction)";
-    }
-    Info<< ", " << route.size() << " waypoints." << endl;
+    const scalar finalTime = sumOf(edgeTimes);
+    Info<< "[Zermelo] Curve optimisation complete: TTF " << initialTime
+        << " s -> " << finalTime << " s ("
+        << 100*(initialTime - finalTime)/max(initialTime, VSMALL)
+        << "% reduction)." << endl;
 }
 
 
@@ -1401,86 +1381,105 @@ bool ZermeloTrjFull::buildTrajectory
     std::vector<point>& waypoints
 ) const
 {
-    if (!UInterpolatorPtr_.valid() || baselineKnots_.size() < 2)
+    Info<< "[Zermelo] Full Zermelo route: flow-aware optimisation between "
+        << "the knots of the no-flow baseline." << endl;
+    if (!UInterpolatorPtr_.valid())
     {
-        Info<< "[Zermelo full] No velocity field or baseline knots are "
-            << "prepared; the full Zermelo route cannot be built." << endl;
+        Info<< "[Zermelo] Full Zermelo calculation cancelled: no velocity "
+            << "field U is available." << endl;
         return false;
     }
 
     const Point2 start2(start.x(), start.y());
     const Point2 end2(end.x(), end.y());
-    if
-    (
-        bg::distance
-        (
-            Point2(baselineKnots_.front().x(), baselineKnots_.front().y()),
-            start2
-        ) > domainTolerance_
-     || bg::distance
-        (
-            Point2(baselineKnots_.back().x(), baselineKnots_.back().y()),
-            end2
-        ) > domainTolerance_
-    )
+    if (!pointIsClear(start2) || !pointIsClear(end2))
     {
-        Info<< "[Zermelo full] The baseline knots do not start at "
-            << "startPoint and end at endPoint; the full Zermelo route "
-            << "cannot be built." << endl;
+        Info<< "[Zermelo] Route unreachable: an endpoint lies inside an "
+            << "expanded obstacle." << endl;
         return false;
     }
 
-    // Ordered mandatory knots; the end knots are the exact route endpoints
-    std::vector<Point2> knots(1, start2);
-    for (std::size_t knoti = 1; knoti + 1 < baselineKnots_.size(); ++knoti)
+    std::vector<point> baseline;
+    if (!acquireBaselineKnots(baseline))
     {
-        const Point2 knot(baselineKnots_[knoti].x(), baselineKnots_[knoti].y());
-        if (bg::distance(knot, knots.back()) > geometryTolerance_)
-        {
-            knots.push_back(knot);
-        }
+        return false;
     }
-    if (bg::distance(end2, knots.back()) > geometryTolerance_ || knots.size() < 2)
+
+    std::vector<Point2> knots;
+    if (!verifyBaseline(baseline, knots))
     {
-        knots.push_back(end2);
+        return false;
+    }
+
+    scalar baselineLength = 0;
+    for (std::size_t knoti = 1; knoti < knots.size(); ++knoti)
+    {
+        baselineLength += bg::distance(knots[knoti - 1], knots[knoti]);
+    }
+    if (baselineLength <= 1e3*geometryTolerance_)
+    {
+        waypoints.clear();
+        waypoints.push_back(start);
+        waypoints.push_back(end);
+        return true;
+    }
+
+    sampleSpacing_ =
+        flowSampleSpacing_ > 0
+      ? flowSampleSpacing_
+      : baselineLength/(4*flowSamplesAlong_);
+    sampleSpacing_ = max(sampleSpacing_, 1e3*geometryTolerance_);
+    Info<< "[Zermelo] Flow integration step " << sampleSpacing_
+        << " m, device speed " << deviceSpeed_ << " m/s, U from time "
+        << velocityTime_ << '.' << endl;
+
+    scalar baselineTime = 0;
+    const bool baselineFlyable =
+        routeIsClear(knots) && routeTravelTime(knots, baselineTime);
+    if (baselineFlyable)
+    {
+        Info<< "[Zermelo] No-flow baseline flown in U: TTF " << baselineTime
+            << " s (still-fluid estimate " << baselineLength/deviceSpeed_
+            << " s)." << endl;
     }
     else
     {
-        knots.back() = end2;
+        Info<< "[Zermelo] The no-flow baseline is not flyable in U as it "
+            << "stands (still-fluid estimate " << baselineLength/deviceSpeed_
+            << " s)." << endl;
     }
 
-    const label nSegments = knots.size() - 1;
-    Info<< "[Zermelo full] Solving the Zermelo problem on " << nSegments
-        << " segments between " << knots.size() << " ordered baseline "
-        << "knots (flow sample spacing " << sampleSpacing_ << " m)." << endl;
-
-    std::vector<Point2> route(1, knots.front());
+    // Segment-by-segment Zermelo solutions between consecutive knots
+    const std::size_t nSegments = knots.size() - 1;
+    std::vector<Point2> route(1, knots[0]);
     std::vector<bool> fixed(1, true);
     label nextPercent = 0;
-    reportProgress("Segment Zermelo solving", 0, nSegments, nextPercent);
-    for (label segmenti = 0; segmenti < nSegments; ++segmenti)
+    reportProgress
+    (
+        "Segment-by-segment Zermelo solving",
+        0,
+        nSegments,
+        nextPercent
+    );
+    for (std::size_t segmenti = 0; segmenti < nSegments; ++segmenti)
     {
         std::vector<Point2> path;
         if
         (
-            bg::distance(knots[segmenti], knots[segmenti + 1])
-         <= geometryTolerance_
+            !solveSegment
+            (
+                knots[segmenti],
+                knots[segmenti + 1],
+                segmenti,
+                nSegments,
+                path
+            )
         )
         {
-            path.push_back(knots[segmenti]);
-            path.push_back(knots[segmenti + 1]);
-        }
-        else if
-        (
-            !solveSegment(segmenti, knots[segmenti], knots[segmenti + 1], path)
-        )
-        {
-            Info<< "[Zermelo full] The route is unreachable: no feasible "
-                << "wind-corrected connection exists between baseline knots "
-                << segmenti << " (" << knots[segmenti].x() << ' '
-                << knots[segmenti].y() << ") and " << segmenti + 1 << " ("
-                << knots[segmenti + 1].x() << ' ' << knots[segmenti + 1].y()
-                << ")." << endl;
+            Info<< "[Zermelo] Route unreachable: no feasible wind-corrected "
+                << "path connects baseline knots " << segmenti << " and "
+                << segmenti + 1 << " at device speed " << deviceSpeed_
+                << " m/s." << endl;
             return false;
         }
 
@@ -1491,7 +1490,7 @@ bool ZermeloTrjFull::buildTrajectory
         }
         reportProgress
         (
-            "Segment Zermelo solving",
+            "Segment-by-segment Zermelo solving",
             segmenti + 1,
             nSegments,
             nextPercent
@@ -1499,47 +1498,34 @@ bool ZermeloTrjFull::buildTrajectory
     }
 
     scalar combinedTime = 0;
-    routeTravelTime(route, combinedTime);
-    Info<< "[Zermelo full] Combined " << nSegments << " segment solutions "
-        << "into one curve: " << route.size() << " waypoints, TTF "
-        << combinedTime << " s." << endl;
-
-    optimiseCurve(route, fixed);
-
-    // Final check: ordered knots kept, obstacle interiors avoided, flyable
-    std::size_t knoti = 0;
-    for (std::size_t pointi = 0; pointi < route.size(); ++pointi)
+    if (!routeIsClear(route) || !routeTravelTime(route, combinedTime))
     {
-        if (fixed[pointi])
-        {
-            if
-            (
-                knoti >= knots.size()
-             || bg::distance(route[pointi], knots[knoti]) > geometryTolerance_
-            )
-            {
-                FatalErrorInFunction
-                    << "The optimised Zermelo route lost the baseline knot "
-                    << "order" << exit(FatalError);
-            }
-            ++knoti;
-        }
-    }
-    scalar travelTime = 0;
-    bool feasible = knoti == knots.size() && routeTravelTime(route, travelTime);
-    for (std::size_t pointi = 1; feasible && pointi < route.size(); ++pointi)
-    {
-        feasible = segmentIsClear(route[pointi - 1], route[pointi]);
-    }
-    if (!feasible)
-    {
-        Info<< "[Zermelo full] The route is unreachable: the optimised "
-            << "curve is not a feasible wind-corrected path." << endl;
+        Info<< "[Zermelo] Route unreachable: the combined segment solutions "
+            << "do not form a feasible wind-corrected path." << endl;
         return false;
+    }
+    Info<< "[Zermelo] Combined segment route: " << route.size()
+        << " vertices, TTF " << combinedTime << " s." << endl;
+
+    // Global optimisation of the continuous curve with fixed knots
+    const std::vector<Point2> combinedRoute(route);
+    optimizeCurve(route, fixed);
+
+    scalar optimizedTime = 0;
+    if
+    (
+        !routeIsClear(route)
+     || !routeTravelTime(route, optimizedTime)
+     || optimizedTime > combinedTime
+    )
+    {
+        Info<< "[Zermelo] The optimised curve is not an improvement; the "
+            << "combined segment route is kept." << endl;
+        route = combinedRoute;
+        optimizedTime = combinedTime;
     }
 
     waypoints.clear();
-    waypoints.reserve(route.size());
     for (std::size_t pointi = 0; pointi < route.size(); ++pointi)
     {
         waypoints.push_back
@@ -1547,70 +1533,21 @@ bool ZermeloTrjFull::buildTrajectory
             point(route[pointi].x(), route[pointi].y(), routeHeight_)
         );
     }
+    waypoints.front() = start;
+    waypoints.back() = end;
 
-    scalar baselineTime = 0;
-    const bool baselineFeasible = routeTravelTime(knots, baselineTime);
-    scalar baselineLength = 0;
-    for (std::size_t i = 1; i < knots.size(); ++i)
+    Info<< "[Zermelo] Full Zermelo route complete: " << waypoints.size()
+        << " waypoints through " << knots.size() << " baseline knots, TTF "
+        << optimizedTime << " s";
+    if (baselineFlyable)
     {
-        baselineLength += bg::distance(knots[i - 1], knots[i]);
+        Info<< " (baseline " << baselineTime << " s, "
+            << 100*(baselineTime - optimizedTime)/max(baselineTime, VSMALL)
+            << "% faster)";
     }
-    Info<< "[Zermelo full] Route complete: " << waypoints.size()
-        << " waypoints preserving " << knots.size() << " baseline knots, "
-        << "TTF " << travelTime << " s; baseline in still fluid "
-        << baselineLength/deviceSpeed_ << " s";
-    if (baselineFeasible)
-    {
-        Info<< ", baseline in the flow " << baselineTime << " s." << endl;
-    }
-    else
-    {
-        Info<< ", baseline is not flyable in the flow." << endl;
-    }
+    Info<< '.' << endl;
 
     return true;
-}
-
-
-void ZermeloTrjFull::generate
-(
-    const fileName& outputDir,
-    const ZermeloTrjNoFlow* baselineGenerator
-)
-{
-    const fileName tracksVtk(tracksFileName(outputDir, suffix));
-    const fileName linesVtk(linesFileName(outputDir, suffix));
-    Info<< "[Zermelo full] Full Zermelo route generation started." << endl;
-
-    if (!readVelocityField())
-    {
-        removeTrajectoryFiles(tracksVtk, linesVtk);
-        Info<< "[Zermelo full] Calculation cancelled; no full trajectory "
-            << "output was written." << endl;
-        return;
-    }
-
-    if (!resolveBaseline(outputDir, baselineGenerator))
-    {
-        removeTrajectoryFiles(tracksVtk, linesVtk);
-        Info<< "[Zermelo full] The full route is unavailable; no full "
-            << "trajectory output was written." << endl;
-        return;
-    }
-
-    verifyBaseline();
-
-    scalar baselineLength = 0;
-    for (std::size_t knoti = 1; knoti < baselineKnots_.size(); ++knoti)
-    {
-        baselineLength += mag(baselineKnots_[knoti] - baselineKnots_[knoti - 1]);
-    }
-    sampleSpacing_ =
-        flowSampleSpacing_ > 0
-      ? flowSampleSpacing_
-      : max(baselineLength/400, 10*domainTolerance_);
-
-    ZermeloTrjGen::generate(tracksVtk, linesVtk);
 }
 
 }

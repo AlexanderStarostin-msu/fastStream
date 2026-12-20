@@ -1,4 +1,5 @@
 #include "Zermelo/ZermeloTrjNoFlow.H"
+#include "Zermelo/ZermeloTrjFull.H"
 
 #include "argList.H"
 #include "fvCFD.H"
@@ -363,16 +364,24 @@ int main(int argc, char *argv[])
     const instant latestTime(timeDirs[latestTimeIndex]);
     const fileName velocityPath
     (
-        targetCase/timeDirs[latestTimeIndex].name()/"U"
+        targetCase/latestTime.name()/"U"
     );
     const bool hasVelocityField =
         exists(velocityPath) || exists(fileName(velocityPath + ".gz"));
     const bool hasNoFlowGenerator = inputDict.found("ZermeloTrjNoFlow");
-    if (!hasVelocityField && !hasNoFlowGenerator)
+    const bool hasFullGenerator = inputDict.found("ZermeloTrjFull");
+    if (!hasVelocityField && hasFullGenerator)
+    {
+        WarningInFunction
+            << "ZermeloTrjFull requires a U field at latest time "
+            << latestTime.name()
+            << "; skipping full trajectory calculations." << endl;
+    }
+    if (!hasVelocityField && !hasNoFlowGenerator && !hasFullGenerator)
     {
         FatalErrorInFunction
             << "The analyzed case has no U field at time "
-            << timeDirs[latestTimeIndex].name()
+            << latestTime.name()
             << " and no flow-independent Zermelo generator is configured"
             << exit(FatalError);
     }
@@ -494,7 +503,11 @@ int main(int argc, char *argv[])
             )
         );
 
-        if (hasNoFlowGenerator)
+        if
+        (
+            hasNoFlowGenerator
+         && (!hasFullGenerator || !hasVelocityField)
+        )
         {
             const dictionary& zermeloDict =
                 inputDict.subDict("ZermeloTrjNoFlow");
@@ -508,18 +521,38 @@ int main(int argc, char *argv[])
 
         if (hasVelocityField)
         {
+            Info<< "Reading velocity field U from final time step "
+                << latestTime.name() << endl;
             volVectorField U
             (
                 IOobject
                 (
                     "U",
-                    caseTime.timeName(),
+                    latestTime.name(),
                     mesh,
                     IOobject::MUST_READ,
                     IOobject::NO_WRITE
                 ),
                 mesh
             );
+
+            if (hasFullGenerator && hasVelocityField)
+            {
+                const dictionary& zermeloDict =
+                    inputDict.subDict("ZermeloTrjFull");
+                ZermeloTrjFull zermelo
+                (
+                    mesh,
+                    inputDict,
+                    zermeloDict,
+                    finalOutput
+                );
+                zermelo.generate
+                (
+                    finalOutput/"zermelo-passive-tracks.vtk",
+                    finalOutput/"zermelo-passive-lines.vtk"
+                );
+            }
 
             validatePatches(startPatches, mesh.boundaryMesh(), "start");
             validatePatches

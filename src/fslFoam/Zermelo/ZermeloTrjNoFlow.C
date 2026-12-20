@@ -62,7 +62,7 @@ ZermeloTrjNoFlow::ZermeloTrjNoFlow
     const dictionary& generatorDict
 )
 :
-    ZermeloTrjGen(mesh, inputDict, generatorDict, false),
+    ZermeloTrjGen(mesh, inputDict, generatorDict, false, "no-flow"),
     collapseLength_
     (
         generatorDict.lookupOrDefault<scalar>("collapseLength", 0.5)
