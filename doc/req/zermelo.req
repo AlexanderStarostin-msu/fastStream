@@ -81,14 +81,17 @@ ZermeloTrjFull shall:
   otherwise extract from the no-flow trajectory file the knots for further computes;
   invoke the no-flow generator only when the analysis dictionary contains an explicit ZermeloTrjNoFlow block;
   after generation, reuse the baseline generator's in-memory knots instead of revalidating its serialized VTK output.
-- report baseline waypoint or segment intersections with expanded obstacle interiors as warnings and continue full-route optimization; do not treat these checks alone as a reason to cancel calculations.
+- do not stop segment optimization solely because a baseline knot or segment intersects an expanded obstacle; retain every baseline knot and allow segment checks to continue from or to colliding knots;
+- after full-route optimization, report a warning summary with the number of violating waypoints and segments and the maximum estimated penetration distance into expanded obstacles.
 - read velocity field $U$ from the latest numeric time step in the analyzed case, if it is absent, show warning and cancel calculations;
 - extract the ordered sequence of knots from the baseline path;
 - use the ordered sequence of knots from the baseline trajectory as mandatory optimization vertices defining the route topology;
-- between each pair of consecutive baseline knots (including start and destination), construct a local flow-aware optimization graph using CFD velocity field UUU, obstacle vertices, and additional flow-sampling points;
-- determine the minimum-travel-time connection between each pair of consecutive baseline knots and combine the resulting segment trajectories into a single route;
+- between each pair of consecutive baseline knots, initialize a direct connection and optimize its sampled curve for minimum travel time using the local CFD velocity field and progressive spatial refinement;
+- apply obstacle-clearance checks during curve optimization without running an all-pairs visibility-graph search;
+- combine the optimized connections into one route;
 - the final route shall preserve the baseline knot ordering and shall not skip intermediate baseline knots;
-- these segment solutions shall then be combined into a single continuous curve and globally optimized for minimum TTF.
+- the resulting route shall minimize estimated TTF subject to preserving baseline knots.
+- flow-aware optimization shall minimize travel time rather than force geometric deviation from the baseline; straight segments may remain optimal in spatially uniform flow.
 - use the single start point, single destination point, and expanded obstacle footprints (offset by minObstacleClearance) prepared by ZermeloTrjGen;
 - ensure that no segment of the wind-corrected path enters the interior of an expanded obstacle;
 - report the route as unreachable when no feasible wind-corrected path exists;
