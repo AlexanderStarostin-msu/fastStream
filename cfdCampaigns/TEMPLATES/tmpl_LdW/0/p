@@ -14,7 +14,7 @@ dimensions      [0 2 -2 0 0 0 0];
 internalField   uniform 0;
 boundaryField
 {
-    // Updated by bndFromMap.py at 2026-10-30T21:43:11Z (UTC)
+    // Updated by bndFromMap.py at 2026-12-27T21:20:49Z (UTC)
     ground
     {
         type zeroGradient;
@@ -27,16 +27,16 @@ boundaryField
 
     outlet
     {
-        type totalPressure;  p0 uniform 0;  value uniform 0;
+        type zeroGradient;
     }
 
     sides
     {
-        type symmetry;
+        type zeroGradient;
     }
 
     top
     {
-        type symmetry;
+        type symmetryPlane;
     }
 }

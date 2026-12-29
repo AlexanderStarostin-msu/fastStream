@@ -30,14 +30,13 @@ FoamFile
     }
     sides
     {
-        type            symmetry;
-        inGroups        List<word> 1(symmetry);
+        type            patch;
         nFaces          5880;
         startFace       1532296;
     }
     top
     {
-        type            symmetry;
+        type            symmetryPlane;
         inGroups        List<word> 1(symmetry);
         nFaces          2400;
         startFace       1538176;

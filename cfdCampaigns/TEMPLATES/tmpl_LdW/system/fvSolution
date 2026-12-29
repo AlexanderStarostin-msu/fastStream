@@ -43,19 +43,20 @@ SIMPLE
     nNonOrthogonalCorrectors 0;
     pRefCell        0;
     pRefValue       0;
-
 }
 
 potentialFlow
 {
     nNonOrthogonalCorrectors 10;
+    pRefCell        0;
+    pRefValue       0;
 }
 
 relaxationFactors
 {
     fields
     {
-        p               0.4;
+        p               0.3;
     }
     equations
     {

@@ -14,7 +14,7 @@ dimensions      [0 0 -1 0 0 0 0];
 internalField   uniform 0;
 boundaryField
 {
-    // Updated by bndFromMap.py at 2026-10-30T21:43:11Z (UTC)
+    // Updated by bndFromMap.py at 2026-12-27T21:20:49Z (UTC)
     ground
     {
         type omegaWallFunction;       value uniform 1.0;
@@ -27,16 +27,16 @@ boundaryField
 
     outlet
     {
-        type zeroGradient;
+        type fixedValue;    value uniform 1.0;
     }
 
     sides
     {
-        type symmetry;
+        type fixedValue;    value uniform 1.0;
     }
 
     top
     {
-        type symmetry;
+        type symmetryPlane;
     }
 }

@@ -5,26 +5,23 @@
 # Turbulence entries assume a standard k-epsilon RANS model and 5% inlet
 # turbulence intensity. 
 inlet:
-    U:  type inletOutlet;        value uniform ($Ux $Uy 0);   inletValue uniform ($Ux $Uy 0);
-    p:  type zeroGradient;
-    k:  type fixedValue;        value uniform 0.00375;
-    epsilon:    type fixedValue;    value uniform 0.000004;
-    omega:      type fixedValue;    value uniform 1.0;
-    nut:        type calculated;      value uniform 0;
+    U:          type inletOutlet; value uniform ($Ux $Uy 0); inletValue uniform ($Ux $Uy 0);
+    p:          type zeroGradient;
+    k:          type inletOutlet;               value $internalField; inletValue $internalField;
+    epsilon:    type inletOutlet;               value $internalField; inletValue $internalField;
+    nut:         type calculated; value uniform 0;
 outlet:
-    U:  type inletOutlet;        value uniform ($Ux $Uy 0);   inletValue uniform ($Ux $Uy 0);
-    p:  type zeroGradient;
-    k:  type fixedValue;        value uniform 0.00375;
-    epsilon:    type fixedValue;    value uniform 0.000004;
-    omega:      type fixedValue;    value uniform 1.0;
-    nut:        type calculated;      value uniform 0;
+    U:          type inletOutlet; value uniform ($Ux $Uy 0); inletValue uniform ($Ux $Uy 0);
+    p:          type zeroGradient;
+    k:          type inletOutlet;               value $internalField; inletValue $internalField;
+    epsilon:    type inletOutlet;               value $internalField;   inletValue $internalField;
+    nut:         type calculated; value uniform 0;
 sides:
-    U:  type inletOutlet;        value uniform ($Ux $Uy 0);   inletValue uniform ($Ux $Uy 0);
-    p:  type zeroGradient;
-    k:  type fixedValue;        value uniform 0.00375;
-    epsilon:    type fixedValue;    value uniform 0.000004;
-    omega:      type fixedValue;    value uniform 1.0;
-    nut:        type calculated;      value uniform 0;
+    U:          type inletOutlet; value uniform ($Ux $Uy 0); inletValue uniform ($Ux $Uy 0);
+    p:          type zeroGradient;
+    k:          type inletOutlet;               value $internalField; inletValue $internalField;
+    epsilon:    type inletOutlet;               value $internalField; inletValue $internalField;
+    nut:         type calculated; value uniform 0;
 top:
     U:   type symmetryPlane;
     p:   type symmetryPlane;

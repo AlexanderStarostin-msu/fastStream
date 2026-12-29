@@ -14,7 +14,7 @@ dimensions      [0 2 -1 0 0 0 0];
 internalField   uniform 0;
 boundaryField
 {
-    // Updated by bndFromMap.py at 2026-10-30T21:43:11Z (UTC)
+    // Updated by bndFromMap.py at 2026-12-27T21:20:49Z (UTC)
     ground
     {
         type nutkWallFunction;        value uniform 0;
@@ -22,21 +22,21 @@ boundaryField
 
     inlet
     {
-        type calculated;      value uniform 0;
+        type calculated; value uniform 0;
     }
 
     outlet
     {
-        type zeroGradient;
+        type calculated; value uniform 0;
     }
 
     sides
     {
-        type symmetry;
+        type calculated; value uniform 0;
     }
 
     top
     {
-        type symmetry;
+        type symmetryPlane;
     }
 }

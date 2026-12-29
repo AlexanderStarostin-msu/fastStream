@@ -14,7 +14,7 @@ dimensions      [0 2 -2 0 0 0 0];
 internalField   uniform 0.00375;
 boundaryField
 {
-    // Updated by bndFromMap.py at 2026-10-30T21:43:11Z (UTC)
+    // Updated by bndFromMap.py at 2026-12-27T21:20:49Z (UTC)
     ground
     {
         type kqRWallFunction;        value uniform 0.00375;
@@ -22,21 +22,21 @@ boundaryField
 
     inlet
     {
-        type fixedValue;        value uniform 0.00375;
+        type inletOutlet;               value $internalField; inletValue $internalField;
     }
 
     outlet
     {
-        type zeroGradient;
+        type inletOutlet;               value $internalField; inletValue $internalField;
     }
 
     sides
     {
-        type symmetry;
+        type inletOutlet;               value $internalField; inletValue $internalField;
     }
 
     top
     {
-        type symmetry;
+        type symmetryPlane;
     }
 }
