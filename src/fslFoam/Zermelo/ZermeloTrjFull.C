@@ -419,8 +419,16 @@ bool ZermeloTrjFull::acquireBaselineKnots(std::vector<point>& knots) const
     );
     baselineGenerator.generate
     (
-        ZermeloTrajectoryWriter::tracksFile(outputDir_, baselineSuffix),
-        ZermeloTrajectoryWriter::linesFile(outputDir_, baselineSuffix)
+        ZermeloTrajectoryWriter::tracksFile
+        (
+            outputDir_,
+            baselineGenerator.trajectorySuffix()
+        ),
+        ZermeloTrajectoryWriter::linesFile
+        (
+            outputDir_,
+            baselineGenerator.trajectorySuffix()
+        )
     );
 
     knots = baselineGenerator.trajectoryWaypoints();

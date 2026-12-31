@@ -893,9 +893,6 @@ ZermeloTrjGen::extractObstacleFootprints
 }
 
 
-word ZermeloTrjGen::suffix_;
-
-
 ZermeloTrjGen::ZermeloTrjGen
 (
     const fvMesh& mesh,
@@ -908,6 +905,7 @@ ZermeloTrjGen::ZermeloTrjGen
     mesh_(mesh),
     inputDict_(inputDict),
     generatorDict_(generatorDict),
+    suffix_(suffix),
     variableHeight_
     (
         generatorDict.lookupOrDefault<Switch>("variableHeight", false)
@@ -929,8 +927,6 @@ ZermeloTrjGen::ZermeloTrjGen
     bufferedObstacles_(),
     bufferedEnvelopes_()
 {
-    suffix_ = suffix;
-
     Info<< "[Zermelo] Validating route configuration." << endl;
     if (variableHeight_ && !supportsVariableHeight)
     {

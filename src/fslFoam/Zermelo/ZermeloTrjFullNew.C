@@ -99,7 +99,7 @@ ZermeloTrjFull::ZermeloTrjFull
     const fileName& baselineLines
 )
 :
-    ZermeloTrjGen(mesh, inputDict, generatorDict, false),
+    ZermeloTrjGen(mesh, inputDict, generatorDict, false, "full"),
     velocity_(velocity),
     meshSearch_(mesh),
     baselineTracks_(baselineTracks),

@@ -25,6 +25,7 @@ protected:
     const fvMesh& mesh_;
     const dictionary& inputDict_;
     const dictionary& generatorDict_;
+    const word suffix_;
     bool variableHeight_;
     scalar routeHeight_;
     scalar minObstacleClearance_;
@@ -56,8 +57,6 @@ protected:
     bool segmentIsClear(const Point2& start, const Point2& end) const;
 
 private:
-    static word suffix_;
-
     static std::vector<Segment2> intersectPatch
     (
         const fvMesh& mesh,
@@ -77,7 +76,7 @@ private:
     void prepareObstacles();
 
 public:
-    static word trajectorySuffix()
+    const word& trajectorySuffix() const
     {
         return suffix_;
     }
@@ -87,8 +86,8 @@ public:
         const fvMesh& mesh,
         const dictionary& inputDict,
         const dictionary& generatorDict,
-        const bool supportsVariableHeight = false,
-        const word& suffix = word()
+        const bool supportsVariableHeight,
+        const word& suffix
     );
 
     virtual ~ZermeloTrjGen();

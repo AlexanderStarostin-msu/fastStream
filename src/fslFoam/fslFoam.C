@@ -1,5 +1,6 @@
 #include "Zermelo/ZermeloTrjNoFlow.H"
 #include "Zermelo/ZermeloTrjFull.H"
+#include "Zermelo/ZermeloTrajectoryWriter.H"
 
 #include "argList.H"
 #include "fvCFD.H"
@@ -514,8 +515,16 @@ int main(int argc, char *argv[])
             ZermeloTrjNoFlow zermelo(mesh, inputDict, zermeloDict);
             zermelo.generate
             (
-                finalOutput/"zermelo-no-flow-tracks.vtk",
-                finalOutput/"zermelo-no-flow-lines.vtk"
+                ZermeloTrajectoryWriter::tracksFile
+                (
+                    finalOutput,
+                    zermelo.trajectorySuffix()
+                ),
+                ZermeloTrajectoryWriter::linesFile
+                (
+                    finalOutput,
+                    zermelo.trajectorySuffix()
+                )
             );
         }
 
@@ -549,8 +558,16 @@ int main(int argc, char *argv[])
                 );
                 zermelo.generate
                 (
-                    finalOutput/"zermelo-passive-tracks.vtk",
-                    finalOutput/"zermelo-passive-lines.vtk"
+                    ZermeloTrajectoryWriter::tracksFile
+                    (
+                        finalOutput,
+                        zermelo.trajectorySuffix()
+                    ),
+                    ZermeloTrajectoryWriter::linesFile
+                    (
+                        finalOutput,
+                        zermelo.trajectorySuffix()
+                    )
                 );
             }
 
