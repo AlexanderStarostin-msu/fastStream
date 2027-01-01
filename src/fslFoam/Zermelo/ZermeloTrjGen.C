@@ -342,6 +342,211 @@ std::vector<ZermeloTrjGen::Point2> facePlaneIntersections
 }
 
 
+bool fluidAt
+(
+    const fvMesh& mesh,
+    const ZermeloTrjGen::Point2& position,
+    const scalar height
+)
+{
+    // Route planes on a boundary (e.g. a free surface) are probed just
+    // inside the mesh
+    const scalar offsets[] = {0, -1e-8, 1e-8, -1e-6, 1e-6, -1e-4, 1e-4};
+    const scalar span = mag(mesh.bounds().span());
+    for (label offseti = 0; offseti < 7; ++offseti)
+    {
+        const point location
+        (
+            position.x(),
+            position.y(),
+            height + offsets[offseti]*span
+        );
+        if (mesh.findCell(location) >= 0)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+
+// Closes an open obstacle contour, e.g. a river bank cut by the inlet and
+// outlet planes, around its non-fluid side (land or shallow water).
+// The contour ends are extended to a box enclosing the mesh and the box
+// boundary is followed on the side of the contour where the route plane
+// has no fluid cells.
+ZermeloTrjGen::Polygon2 closeOpenContour
+(
+    const fvMesh& mesh,
+    const std::vector<ZermeloTrjGen::Point2>& chain,
+    const scalar height,
+    const scalar tolerance
+)
+{
+    typedef ZermeloTrjGen::Point2 Point2;
+
+    label leftVotes = 0;
+    label rightVotes = 0;
+    for (std::size_t pointi = 0; pointi + 1 < chain.size(); ++pointi)
+    {
+        const Point2& a = chain[pointi];
+        const Point2& b = chain[pointi + 1];
+        const scalar length = bg::distance(a, b);
+        if (length <= tolerance)
+        {
+            continue;
+        }
+
+        const scalar offset = 0.25*length;
+        const scalar nx = -(b.y() - a.y())/length;
+        const scalar ny = (b.x() - a.x())/length;
+        const Point2 middle(0.5*(a.x() + b.x()), 0.5*(a.y() + b.y()));
+        const bool leftFluid =
+            fluidAt
+            (
+                mesh,
+                Point2(middle.x() + offset*nx, middle.y() + offset*ny),
+                height
+            );
+        const bool rightFluid =
+            fluidAt
+            (
+                mesh,
+                Point2(middle.x() - offset*nx, middle.y() - offset*ny),
+                height
+            );
+        if (leftFluid && !rightFluid)
+        {
+            ++leftVotes;
+        }
+        else if (rightFluid && !leftFluid)
+        {
+            ++rightVotes;
+        }
+    }
+
+    if (leftVotes == rightVotes)
+    {
+        FatalErrorInFunction
+            << "Cannot determine the non-fluid side of an open obstacle "
+            << "contour from " << chain.front().x() << ' '
+            << chain.front().y() << " to " << chain.back().x() << ' '
+            << chain.back().y() << " in the Zermelo route plane"
+            << exit(FatalError);
+    }
+    const bool fluidOnLeft = leftVotes > rightVotes;
+
+    const boundBox& bounds = mesh.bounds();
+    const scalar margin = 0.05*mag(bounds.span()) + 10*tolerance;
+    const scalar xMin = bounds.min().x() - margin;
+    const scalar xMax = bounds.max().x() + margin;
+    const scalar yMin = bounds.min().y() - margin;
+    const scalar yMax = bounds.max().y() + margin;
+    const scalar width = xMax - xMin;
+    const scalar depth = yMax - yMin;
+    const scalar perimeter = 2*(width + depth);
+
+    // Extension of a contour end along its last segment to the box
+    const auto boxExit = [&](const Point2& end, const Point2& inner)
+    {
+        const scalar length = max(bg::distance(end, inner), VSMALL);
+        const scalar dx = (end.x() - inner.x())/length;
+        const scalar dy = (end.y() - inner.y())/length;
+        const scalar tx =
+            dx > VSMALL ? (xMax - end.x())/dx
+          : dx < -VSMALL ? (xMin - end.x())/dx
+          : GREAT;
+        const scalar ty =
+            dy > VSMALL ? (yMax - end.y())/dy
+          : dy < -VSMALL ? (yMin - end.y())/dy
+          : GREAT;
+        if (tx <= ty)
+        {
+            return Point2(dx > 0 ? xMax : xMin, end.y() + tx*dy);
+        }
+        return Point2(end.x() + ty*dx, dy > 0 ? yMax : yMin);
+    };
+
+    // Counter-clockwise position along the box boundary
+    const auto boxPosition = [&](const Point2& position)
+    {
+        const scalar eps = 1e-9*perimeter;
+        if (mag(position.y() - yMin) <= eps)
+        {
+            return position.x() - xMin;
+        }
+        if (mag(position.x() - xMax) <= eps)
+        {
+            return width + position.y() - yMin;
+        }
+        if (mag(position.y() - yMax) <= eps)
+        {
+            return width + depth + xMax - position.x();
+        }
+        return 2*width + depth + yMax - position.y();
+    };
+
+    const Point2 startExit = boxExit(chain.front(), chain[1]);
+    const Point2 endExit = boxExit(chain.back(), chain[chain.size() - 2]);
+
+    ZermeloTrjGen::Polygon2 polygon;
+    polygon.outer().push_back(startExit);
+    for (std::size_t pointi = 0; pointi < chain.size(); ++pointi)
+    {
+        polygon.outer().push_back(chain[pointi]);
+    }
+    polygon.outer().push_back(endExit);
+
+    // Walk along the box from the end exit back to the start exit, keeping
+    // the non-fluid side inside the polygon
+    const Point2 corners[] =
+    {
+        Point2(xMin, yMin),
+        Point2(xMax, yMin),
+        Point2(xMax, yMax),
+        Point2(xMin, yMax)
+    };
+    const scalar cornerPositions[] =
+        {0, width, width + depth, 2*width + depth};
+    const scalar endPosition = boxPosition(endExit);
+    const scalar startPosition = boxPosition(startExit);
+    const bool clockwise = fluidOnLeft;
+    const scalar walkLength =
+        clockwise
+      ? std::fmod(endPosition - startPosition + perimeter, perimeter)
+      : std::fmod(startPosition - endPosition + perimeter, perimeter);
+
+    std::vector<std::pair<scalar, label>> walkCorners;
+    for (label corneri = 0; corneri < 4; ++corneri)
+    {
+        const scalar distance =
+            clockwise
+          ? std::fmod
+            (
+                endPosition - cornerPositions[corneri] + perimeter,
+                perimeter
+            )
+          : std::fmod
+            (
+                cornerPositions[corneri] - endPosition + perimeter,
+                perimeter
+            );
+        if (distance > 0 && distance < walkLength)
+        {
+            walkCorners.push_back(std::make_pair(distance, corneri));
+        }
+    }
+    std::sort(walkCorners.begin(), walkCorners.end());
+    for (std::size_t corneri = 0; corneri < walkCorners.size(); ++corneri)
+    {
+        polygon.outer().push_back(corners[walkCorners[corneri].second]);
+    }
+    polygon.outer().push_back(polygon.outer().front());
+
+    return polygon;
+}
+
+
 }
 
 
@@ -506,6 +711,79 @@ ZermeloTrjGen::extractObstacleFootprints
         nextContourPercent
     );
 
+    // Open contours, e.g. river banks cut by the inlet and outlet planes,
+    // run between two contour vertices with a single segment each
+    for (std::size_t nodei = 0; nodei < graphPoints.size(); ++nodei)
+    {
+        if (adjacency[nodei].size() != 1 || visited[adjacency[nodei][0]])
+        {
+            continue;
+        }
+
+        std::vector<Point2> chain(1, graphPoints[nodei]);
+        label currentNode = nodei;
+        label currentEdge = adjacency[nodei][0];
+        while (currentEdge >= 0)
+        {
+            visited[currentEdge] = true;
+            ++completedContourEdges;
+            reportProgress
+            (
+                "Obstacle contour tracing",
+                completedContourEdges,
+                edges.size(),
+                nextContourPercent
+            );
+
+            const EdgeKey& edge = edges[currentEdge];
+            currentNode =
+                edge.first == currentNode ? edge.second : edge.first;
+            chain.push_back(graphPoints[currentNode]);
+
+            if (adjacency[currentNode].size() > 2)
+            {
+                FatalErrorInFunction
+                    << "Obstacle patch intersection is not a set of "
+                    << "footprints (a contour vertex has "
+                    << adjacency[currentNode].size() << " segments)"
+                    << exit(FatalError);
+            }
+
+            currentEdge = -1;
+            for
+            (
+                std::size_t adjacentEdgei = 0;
+                adjacentEdgei < adjacency[currentNode].size();
+                ++adjacentEdgei
+            )
+            {
+                const label candidateEdge =
+                    adjacency[currentNode][adjacentEdgei];
+                if (!visited[candidateEdge])
+                {
+                    currentEdge = candidateEdge;
+                    break;
+                }
+            }
+        }
+
+        Polygon2 polygon =
+            closeOpenContour(mesh, chain, height, tolerance);
+        bg::correct(polygon);
+
+        std::string validityReason;
+        if (!bg::is_valid(polygon, validityReason))
+        {
+            FatalErrorInFunction
+                << "Invalid obstacle footprint closed from an open "
+                << "contour: " << validityReason
+                << exit(FatalError);
+        }
+        Info<< "[Zermelo] Closed an open obstacle contour of "
+            << chain.size() << " vertices on its non-fluid side." << endl;
+        polygons.push_back(polygon);
+    }
+
     for (std::size_t edgei = 0; edgei < edges.size(); ++edgei)
     {
         if (visited[edgei])
@@ -620,12 +898,14 @@ ZermeloTrjGen::ZermeloTrjGen
     const fvMesh& mesh,
     const dictionary& inputDict,
     const dictionary& generatorDict,
-    const bool supportsVariableHeight
+    const bool supportsVariableHeight,
+    const word& suffix
 )
 :
     mesh_(mesh),
     inputDict_(inputDict),
     generatorDict_(generatorDict),
+    suffix_(suffix),
     variableHeight_
     (
         generatorDict.lookupOrDefault<Switch>("variableHeight", false)
@@ -644,7 +924,8 @@ ZermeloTrjGen::ZermeloTrjGen
     endPoint_(point(0, 0, 0)),
     generatedWaypoints_(),
     obstacleFootprints_(),
-    bufferedObstacles_()
+    bufferedObstacles_(),
+    bufferedEnvelopes_()
 {
     Info<< "[Zermelo] Validating route configuration." << endl;
     if (variableHeight_ && !supportsVariableHeight)
@@ -658,7 +939,8 @@ ZermeloTrjGen::ZermeloTrjGen
     if (!inputDict.found("minHeight") || !inputDict.found("maxHeight"))
     {
         FatalIOErrorInFunction(inputDict)
-            << "ZermeloTrjNoFlow requires finite minHeight and maxHeight"
+            << "Zermelo trajectory generators require finite minHeight and "
+            << "maxHeight"
             << exit(FatalIOError);
     }
 
@@ -888,6 +1170,12 @@ scalar ZermeloTrjGen::trajectoryTravelTime
 }
 
 
+string ZermeloTrjGen::trajectoryDescription() const
+{
+    return trajectorySuffix();
+}
+
+
 void ZermeloTrjGen::prepareObstacles()
 {
     const bg::strategy::buffer::distance_symmetric<scalar> distanceStrategy
@@ -953,6 +1241,17 @@ void ZermeloTrjGen::prepareObstacles()
             nextPercent
         );
     }
+
+    bufferedEnvelopes_.resize(bufferedObstacles_.size());
+    for
+    (
+        std::size_t polyi = 0;
+        polyi < bufferedObstacles_.size();
+        ++polyi
+    )
+    {
+        bg::envelope(bufferedObstacles_[polyi], bufferedEnvelopes_[polyi]);
+    }
 }
 
 
@@ -965,7 +1264,11 @@ bool ZermeloTrjGen::pointIsClear(const Point2& position) const
         ++polyi
     )
     {
-        if (bg::within(position, bufferedObstacles_[polyi]))
+        if
+        (
+            bg::covered_by(position, bufferedEnvelopes_[polyi])
+         && bg::within(position, bufferedObstacles_[polyi])
+        )
         {
             return false;
         }
@@ -980,6 +1283,9 @@ bool ZermeloTrjGen::segmentIsClear
     const Point2& end
 ) const
 {
+    Box2 segmentEnvelope;
+    bg::envelope(Segment2(start, end), segmentEnvelope);
+
     for
     (
         std::size_t polyi = 0;
@@ -989,7 +1295,8 @@ bool ZermeloTrjGen::segmentIsClear
     {
         if
         (
-            segmentEntersPolygon
+            bg::intersects(segmentEnvelope, bufferedEnvelopes_[polyi])
+         && segmentEntersPolygon
             (
                 start,
                 end,
@@ -1063,7 +1370,8 @@ void ZermeloTrjGen::generate
     (
         tracksVtk,
         linesVtk,
-        std::vector<ZermeloTrajectory>(1, trajectory)
+        std::vector<ZermeloTrajectory>(1, trajectory),
+        trajectoryDescription()
     );
     // Calculate the direct straight-line distance between start and end
     scalar lineLength = mag(trajectory.end - trajectory.start);

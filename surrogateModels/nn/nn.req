@@ -1,0 +1,54 @@
+REQ-NN-BASE
+mlp_with_fourier.py shall contain the standalone MlpWithFourierFeatures
+nn.Module class and generate Random Fourier features only from normalized
+[x, y, z], concatenating raw cos(beta), sin(beta), and normalized speed
+immediately before the first Linear layer. mlp_raw.py shall contain
+the standalone MlpRaw nn.Module class and concatenate normalized
+[x, y, z, cos(beta), sin(beta), speed] directly before the first
+Linear layer. nn.py shall provide shared checkpoint, training, cache, mesh
+verification, prediction, and OpenFOAM field utilities only. nn.cfg model.kind
+shall select 'with_fourier' or 'raw'. Prediction shall multiply
+dimensionless output by requested speed and guarantee zero velocity at zero
+speed. Cell centres shall be cached beside the model checkpoint and reuse
+entries only when reference case path, time and polyMesh hashes match.
+
+REQ-NN-CAMPAIGN
+The NN workflow shall read 16 campaign cases in numeric case order and use
+all latest numeric-time internal U fields for training. It shall obtain cell
+centres in OpenFOAM internal-cell order using postProcess writeCellCentres,
+verify exact points/faces/owner/neighbour mesh equality for campaign and target
+cases, and reject incompatible cell counts or meshes. Training shall use
+sampled mini-batches so the full coordinate-conditioned dataset need not be
+materialized in accelerator memory. Device, epochs, batch size, steps per epoch,
+learning rate, weight decay, validation sample count and random seed shall be
+configured in nn.cfg. The CPU thread count shall also be configurable.
+
+REQ-NN-PREDICTION
+The workflow shall train a reusable Fourier-MLP checkpoint, predict the
+configured target case bt_105_U_11, and write an OpenFOAM vector field with a
+configured name distinct from U while preserving the target U boundaryField.
+It shall write target comparison metrics to the configured JSON path and
+cumulative training history to a JSON file beside the model checkpoint,
+including a warning flag when target speed lies outside the campaign training
+range. --predict-only shall load the saved checkpoint without retraining.
+--resume-training shall continue from the saved weights and optimizer state
+when available, retaining the checkpoint's normalization and appending epoch
+records; for older checkpoints without optimizer or history state, it shall
+continue from weights with a fresh optimizer and report the unavailable prior
+history. The configured training.epochs value shall be the number of
+additional epochs when resuming. All NN script paths and numerical settings
+shall be read from JSON-formatted nn.cfg, with relative paths resolved from
+that file. Every setting shall be overridable by repeated
+--set section.key=value arguments, with CLI values taking priority. Missing
+required settings shall be listed together and stop execution before training
+begins.
+
+REQ-NN-PIPELINE
+The run_pipeline.py command shall run MLP training, checkpoint continuation
+or checkpoint-only inference, predict the target velocity field, then invoke
+the configured plotStreamlines.py renderer and save a named streamline image.
+It shall preflight the target case, renderer, image path, and section origin
+before starting training. Training epochs shall default to 200 and remain
+configurable.
+Related implementations: surrogateModels/nn/mlp_with_fourier.py and
+surrogateModels/nn/mlp_raw.py.

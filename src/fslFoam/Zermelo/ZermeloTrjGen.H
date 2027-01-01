@@ -19,11 +19,13 @@ public:
     typedef boost::geometry::model::d2::point_xy<scalar> Point2;
     typedef boost::geometry::model::segment<Point2> Segment2;
     typedef boost::geometry::model::polygon<Point2> Polygon2;
+    typedef boost::geometry::model::box<Point2> Box2;
 
 protected:
     const fvMesh& mesh_;
     const dictionary& inputDict_;
     const dictionary& generatorDict_;
+    const word suffix_;
     bool variableHeight_;
     scalar routeHeight_;
     scalar minObstacleClearance_;
@@ -34,6 +36,7 @@ protected:
     std::vector<point> generatedWaypoints_;
     std::vector<Polygon2> obstacleFootprints_;
     std::vector<Polygon2> bufferedObstacles_;
+    std::vector<Box2> bufferedEnvelopes_;
 
     virtual bool buildTrajectory
     (
@@ -46,6 +49,9 @@ protected:
     (
         const std::vector<point>& waypoints
     ) const;
+
+    // Human-readable trajectory kind, e.g. in the VTK title line
+    virtual string trajectoryDescription() const;
 
     bool pointIsClear(const Point2& position) const;
     bool segmentIsClear(const Point2& start, const Point2& end) const;
@@ -70,12 +76,18 @@ private:
     void prepareObstacles();
 
 public:
+    const word& trajectorySuffix() const
+    {
+        return suffix_;
+    }
+
     ZermeloTrjGen
     (
         const fvMesh& mesh,
         const dictionary& inputDict,
         const dictionary& generatorDict,
-        const bool supportsVariableHeight = false
+        const bool supportsVariableHeight,
+        const word& suffix
     );
 
     virtual ~ZermeloTrjGen();

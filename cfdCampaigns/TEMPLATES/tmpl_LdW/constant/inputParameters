@@ -1,0 +1,11 @@
+pi              3.1415926535897932384626;
+
+// wind direction angle from north
+beta_deg        {{ varbeta_deg }};                      // in degrees
+U               {{ varU }};
+
+// calculated parameters
+beta            #calc "(($beta_deg)*($pi)/(180.0))";  // in radians
+Ux              #calc "$U*cos(scalar($beta))";      // wind velocity in x-direction
+Uy              #calc "$U*sin(scalar($beta))";      // wind velocity in y-direction
+

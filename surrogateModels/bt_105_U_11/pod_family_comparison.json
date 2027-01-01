@@ -1,0 +1,114 @@
+{
+  "case": "/workspaces/fastStream/surrogateModels/bt_105_U_11",
+  "simulation_time": "1000",
+  "beta_deg": 105.0,
+  "speed_m_per_s": 11.0,
+  "training_cases": [
+    "0001_bt_0_U_3",
+    "0002_bt_0_U_9",
+    "0003_bt_45_U_3",
+    "0004_bt_45_U_9",
+    "0005_bt_90_U_3",
+    "0006_bt_90_U_9",
+    "0007_bt_135_U_3",
+    "0008_bt_135_U_9",
+    "0009_bt_180_U_3",
+    "0010_bt_180_U_9",
+    "0011_bt_225_U_3",
+    "0012_bt_225_U_9",
+    "0013_bt_270_U_3",
+    "0014_bt_270_U_9",
+    "0015_bt_315_U_3",
+    "0016_bt_315_U_9"
+  ],
+  "reference_mesh_case": "/workspaces/fastStream/cfdCampaigns/windInLdW/0001_bt_0_U_3",
+  "mesh_sha256": "9d83a8b85a4c92f50df73356274600302fe3cd4639d8def01c0a1ca7edce796d",
+  "models": {
+    "POD-RBF": {
+      "archive": "/workspaces/fastStream/surrogateModels/pod/models/pod_rbf.npz",
+      "metrics": {
+        "cell_count": 510747,
+        "vector": {
+          "rmse": 3.2713649001000795,
+          "relative_l2": 0.32012030240610617,
+          "global_cosine_similarity": 0.974917187867089,
+          "absolute_error_percentiles": {
+            "50": 2.851962639708386,
+            "90": 4.529316289825325,
+            "95": 5.3779249667292,
+            "99": 7.212862908445539,
+            "100": 12.722746463228264
+          }
+        },
+        "speed_magnitude": {
+          "simulation_mean": 9.661915235524003,
+          "prediction_mean": 7.255029234373803,
+          "relative_l2": 0.29685626759720063
+        },
+        "components": {
+          "Ux": {
+            "bias": 0.6201689812532141,
+            "mae": 0.972819473643209,
+            "rmse": 1.2338040213847232,
+            "relative_l2": 0.45973840241793873
+          },
+          "Uy": {
+            "bias": -2.233706316861115,
+            "mae": 2.669598641722865,
+            "rmse": 2.969346330968631,
+            "relative_l2": 0.30237669293790925
+          },
+          "Uz": {
+            "bias": 0.01814136959414552,
+            "mae": 0.358578423725914,
+            "rmse": 0.6021115454671319,
+            "relative_l2": 0.6747242460041881
+          }
+        }
+      }
+    },
+    "POD-GPR": {
+      "archive": "/workspaces/fastStream/surrogateModels/pod/models/pod_gpr.npz",
+      "metrics": {
+        "cell_count": 510747,
+        "vector": {
+          "rmse": 3.7567214629690295,
+          "relative_l2": 0.36761500092648347,
+          "global_cosine_similarity": 0.9769428395954151,
+          "absolute_error_percentiles": {
+            "50": 3.6241809352859806,
+            "90": 4.831734543060516,
+            "95": 5.786635435261453,
+            "99": 7.827856645106899,
+            "100": 13.539189933278927
+          }
+        },
+        "speed_magnitude": {
+          "simulation_mean": 9.661915235524003,
+          "prediction_mean": 6.564086848258069,
+          "relative_l2": 0.3543827658371348
+        },
+        "components": {
+          "Ux": {
+            "bias": 1.0003140029403776,
+            "mae": 1.1831612985361442,
+            "rmse": 1.3316263214890527,
+            "relative_l2": 0.4961888169013823
+          },
+          "Uy": {
+            "bias": -2.843649385167757,
+            "mae": 3.142771008066232,
+            "rmse": 3.466878635072068,
+            "relative_l2": 0.35304177406217807
+          },
+          "Uz": {
+            "bias": -0.0139795973455992,
+            "mae": 0.3355835123951884,
+            "rmse": 0.5661095476412079,
+            "relative_l2": 0.6343805239470147
+          }
+        }
+      }
+    }
+  }
+}

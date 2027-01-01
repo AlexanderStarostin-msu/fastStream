@@ -1,0 +1,21 @@
+#!/bin/sh
+set -eu
+
+cd "$(dirname "$0")"
+
+case_dir=$(pwd -P)
+repo_dir=$(CDPATH= cd -- "$case_dir/../.." && pwd)
+
+if [ ! -f constant/polyMesh/faces ]; then
+    python3 "$repo_dir/utils/riverRecognition.py" "$case_dir/straightRiver.png" \
+        --water-mask "$case_dir/waterMask.png" --pixel-size 2.5 --case "$case_dir"
+fi
+
+rm -rf postProcessing
+foamToVTK -latestTime > log.foamToVTK
+fslFoam -case "$case_dir" > log.fslFoam 2>&1
+
+mkdir -p postProcessing/riverCrossing
+python3 "$repo_dir/utils/vizStreamLines.py" "$case_dir" xy --surface surface \
+    > log.vizStreamLines 2>&1
+mv "$case_dir/riverCrossing.png" postProcessing/riverCrossing/

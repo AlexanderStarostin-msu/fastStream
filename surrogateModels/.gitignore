@@ -1,0 +1,14 @@
+windInLdW/
+
+#models
+*.npz
+*.pt
+models/*.json
+
+#case
+**/constant/polyMesh
+
+*.png
+!*_streamlines.png
+
+dynamicCode/

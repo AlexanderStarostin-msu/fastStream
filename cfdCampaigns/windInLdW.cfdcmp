@@ -1,0 +1,32 @@
+{
+  "campaign": {
+    "solvers": [
+      {
+        "solver": "simpleFoam",
+        "template": "tmpl_LdW"
+      }
+    ],
+
+    "grid": [
+        {
+        "single": true
+        }
+    ],
+    "parameters": [
+      {
+        "name": "endTime",
+        "values": [ 1000.0 ]
+      },
+      {
+        "name": "beta_deg",
+        "values": [ 0, 45, 90, 135, 180, 225, 270, 315 ],
+        "addPostfix":"bt"
+      },
+      {
+        "name": "U",
+        "values": [3, 9],
+        "addPostfix":"U"
+      }
+    ]
+  }
+}

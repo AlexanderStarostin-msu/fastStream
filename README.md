@@ -19,7 +19,8 @@ By Q4 2026, development has started on flow-assisted trajectory optimization. Th
 [Full Zermelo problem] (https://en.wikipedia.org/wiki/Zermelo%27s_navigation_problem) is under development.
 
 ##USER CASE 2: River boat navigation
-Under development
+By Q1 2027, the implementation recognizes the river domain, evaluates its flow field, and solves the planar [Zermelo navigation problem](https://en.wikipedia.org/wiki/Zermelo%27s_navigation_problem) for a flow-coupled crossing trajectory.
+![Implemented river navigation workflow](doc/schematic/2027Q1RiverNavigationImplemented.jpg)
 
 ##USER CASE 3: Rove submerssible navigation
 
