@@ -1,0 +1,74 @@
+/*--------------------------------*- C++ -*----------------------------------*\
+| fsFoam input: copy this file into the analysis case's system directory.    |
+\*---------------------------------------------------------------------------*/
+FoamFile
+{
+    format      ascii;
+    class       dictionary;
+    location    "system";
+    object      fsStreamLineDict;
+}
+
+// Simple river crossing extracted from riverFlowSimple.
+// This analysis case is the straight river of
+// straightRiver.png (2.5 m/pixel) processed by utils/riverRecognition.py:
+// river 150 m wide (shores y = 175 m and y = 325 m), up to 4.3 m deep,
+// flowing from the inlet at x = 994 m to the outlet at x = 6 m (-x) with up
+// to 1.33 m/s. The opposite points and full Zermelo solver produce the
+// crossing trajectory in the cross-current flow.
+
+case "./";
+
+// Defaults: one inlet start patch and one outlet destination patch.
+startPatches        (inlet);
+destinationPatches  (outlet);
+
+// The boat moves on the water surface: the Zermelo route plane is the middle
+// of the height range, z = 0.
+minHeight           -1;
+maxHeight           1;
+
+// The river bed is the only obstacle. It meets the water surface along both
+// shores; these open contours are closed on their land side, so the whole
+// river surface is navigable. The clearance keeps the route 0.25 m off the
+// shore lines (and streamline points 0.25 m off the bed).
+minObstacleClearance 0.25;
+obstaclePatches      (bed);
+
+
+// Number of area-weighted seed points over the selected start patches.
+nPoints             100;
+lifeTime            10000;
+nSubCycle           5;
+
+outputStreamLines on;
+
+// Opposite points: straight across the river at x = 500 m, 5 m off the
+// south and the north shore.
+startPoint      (500 180 0);
+endPoint        (500 320 0);
+
+// Zermelo generates one route; nPoints, lifeTime, and nSubCycle apply only
+// to flow streamline integration.
+// Boat speed through the water, just above the fastest current (1.33 m/s):
+// every heading is feasible, but the current dominates the optimal route.
+ZermeloTrjNoFlow
+{
+    deviceSpeed             1.0;
+    variableHeight          false;
+    postCollapseCorrection  true;
+}
+
+ZermeloTrjFull
+{
+    deviceSpeed         1.0;
+    variableHeight      false;
+
+    // Flow-sampling lattice around the baseline segment: half width
+    // 0.5 x segment length (70 m up- and downstream)
+    corridorHalfWidthRatio  0.5;
+    flowSamplesAlong        48;
+    flowSamplesAcross       33;
+    curveRefinementLevels   4;
+    penetrationAnalysis     true;
+}
