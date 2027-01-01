@@ -1,0 +1,53 @@
+REQ-POD-BASE
+The POD surrogate family shall map bearing angle beta_deg and inflow speed U
+to a predicted OpenFOAM internal velocity field while keeping model-specific
+coefficient regression separate from common POD reduction and field handling.
+The Python implementation shall reside in surrogateModels/pod and expose an
+abstract PodSurrogate base class with PodRbf and PodGpr derived classes.
+Campaign snapshots shall be sorted by numeric case index, use each case's
+latest numeric time directory containing U, and have identical cell counts.
+All fields shall be flattened in OpenFOAM cell order and contain three
+components per cell. A target comparison shall verify exact equality of the
+points, faces, owner, and neighbour mesh files against the reference campaign
+case before comparing cellwise velocities. Do not mask, reorder, or interpolate
+cells to conceal a mesh mismatch.
+Implementation: The shared base shall compute the snapshot mean, centered
+singular-value decomposition, truncated right-singular-vector basis, and
+reconstruction. A zero-speed query shall return the zero velocity field.
+
+REQ-POD-RBF
+The POD-RBF model shall regress the retained POD coefficients using
+scipy.interpolate.RBFInterpolator and the configured kernel and smoothing.
+It shall read old RBF NPZ archives containing mean, basis, svals, rbf_centers,
+rbf_weights, kernel, and smoothing, as well as the current model archive format.
+
+REQ-POD-GPR
+The POD-GPR model shall regress all retained POD coefficients jointly with an
+exact Gaussian process using a squared-exponential covariance, normalized
+input features, normalized coefficient targets, and a positive diagonal noise
+term. It shall use a separately configured bearing length scale shared by the
+cosine and sine bearing features and a separately configured speed length
+scale. Optional marginal-likelihood optimization shall be controlled by pod.cfg.
+Model persistence shall use NPZ arrays with allow_pickle=False; loading a
+cached model shall reconstruct predictions without fitting again.
+
+REQ-POD-WORKFLOW
+The command-line workflow shall read JSON model and path settings from pod.cfg,
+load compatible archives unless --refit is specified, and train missing or
+incompatible models from cfdCampaigns/windInLdW. It shall apply both model
+families to the configured target OpenFOAM case, write JSON metrics and a PNG
+comparison, and optionally compute leave-one-case-out and
+leave-one-bearing-out campaign errors. --skip-cv shall disable cross-validation.
+Repeated --set section.key=value command-line overrides shall take precedence
+over JSON values. Missing or unknown settings shall be reported together before
+model loading or training begins.
+The configuration shall provide relative paths for the campaign, target case,
+model archive directory, and comparison output prefix; the POD mode count;
+RBF kernel and smoothing; separate GPR bearing and speed length scales, noise, and optimization
+flag; and the cross-validation flag. Relative paths shall resolve from pod.cfg.
+
+REQ-POD-METRICS
+Comparison metrics shall include global vector relative L2 error, vector RMSE,
+global cosine similarity, velocity-magnitude statistics, component bias/MAE/
+RMSE/relative L2, and absolute vector-error percentiles.
+Related implementation: surrogateModels/pod/pod.py.
